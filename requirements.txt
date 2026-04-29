@@ -1,0 +1,11 @@
+# Core dependencies
+aiohttp>=3.9.0       # async HTTP calls for mistral_client
+requests>=2.31.0     # if mistral_client uses synchronous API calls
+asyncio              # usually built-in, but list for clarity
+
+# Parsing & JSON
+regex>=2023.10.3     # better regex handling
+tokenizers
+python-dotenv
+openai
+radon

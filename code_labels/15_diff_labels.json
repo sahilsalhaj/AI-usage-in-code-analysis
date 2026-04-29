@@ -1,0 +1,37 @@
+{
+  "Android.bp": {
+    "Classification": "Human",
+    "AI Probability": "No_AI",
+    "LLM Called": false
+  },
+  "src/evcp_main.rs": {
+    "Classification": "AI Assisted",
+    "AI Probability": "AI_High",
+    "LLM Called": true
+  },
+  "src/evcp_test.rs": {
+    "Classification": "AI Assisted",
+    "AI Probability": "AI_High",
+    "LLM Called": true
+  },
+  "src/service/evcp_manager.rs": {
+    "Classification": "AI Assisted",
+    "AI Probability": "AI_High",
+    "LLM Called": true
+  },
+  "src/service/evcp_thread.rs": {
+    "Classification": "AI Assisted",
+    "AI Probability": "AI_Medium",
+    "LLM Called": true
+  },
+  "src/states/evcp_state.rs": {
+    "Classification": "Human",
+    "AI Probability": "No_AI",
+    "LLM Called": false
+  },
+  "src/storage/evcp_storage.rs": {
+    "Classification": "Human",
+    "AI Probability": "No_AI",
+    "LLM Called": false
+  }
+}

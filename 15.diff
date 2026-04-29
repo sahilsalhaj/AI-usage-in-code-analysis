@@ -1,0 +1,2256 @@
+diff --git a/Android.bp b/Android.bp
+index 0476f4da9670a99f3d364036ea5ee11e3224b1da..49c9b5135682ef4e35e5ea397b054fddf45484b3 100644
+--- a/Android.bp
++++ b/Android.bp
+@@ -51,26 +51,14 @@ rust_ffi_shared {
+ 
+ rust_test {
+     name: "ev_charge_publisher_test",
++    defaults: ["evcp_defaults"],
+     srcs: [
+         "src/evcp_test.rs",  // Consolidated test entry point
+     ],
+     rustlibs: [
+-        "libprotobuf",
+-        "liblog_rust",
+-        "libsdv_rs",
+-        "libtokio",
+-        "libfutures",
+-        "libfutures_util",
+-        "libbinder_rs",
+-        "libbase64_rust",
+-        "libserde_json",
+-        "libtokio_util",
+-        "libanyhow",
+         "libsdv_mw_rs_com_sdv_ampere_pcu_main_connectivity_ev_charge_publisher",
+         "liboem_vehicle_messages_catalog_ampere_v1",
+         "libnvmhelper",
+-        "libampere_common",
+-        "liblogger",
+     ],
+     proc_macros: [
+         "libasync_trait",
+@@ -84,6 +72,7 @@ rust_test {
+     data: [
+         "test/*",
+     ],
++    ld_flags: ["-Wl,--no-as-needed"],
+     native_coverage: true,
+     product_specific: true,
+ }
+diff --git a/src/evcp_main.rs b/src/evcp_main.rs
+index ef0b3b7f73c846ef538620c8186284032ddfe5a7..42ef5741e37cd69be09585516abfcd03e9da0642 100644
+--- a/src/evcp_main.rs
++++ b/src/evcp_main.rs
+@@ -29,12 +29,12 @@ use crate::service::evcp_manager::EvcpMpsc;
+ use crate::service::evcp_thread;
+ 
+ // Standard Library Imports
+-use log::{debug, error, info, LevelFilter};
++use log::{LevelFilter, debug, error, info};
+ use std::sync::Arc;
+ 
+ // External Crate Imports
+ use std::thread::JoinHandle;
+-use tokio::sync::{mpsc::Receiver, Mutex};
++use tokio::sync::{Mutex, mpsc::Receiver};
+ use tokio_util::sync::CancellationToken;
+ 
+ // Local Module Imports
+@@ -79,7 +79,11 @@ impl ServiceBundle for EvChargePublisherServiceBundle {
+         info!("#PNP on_new {}", SVC_NAME);
+         info!("#PNP on_new_done {}", SVC_NAME);
+         //return this service bundle in new method
+-        EvChargePublisherServiceBundle { cancellation_token: None, context, join_handle: None }
++        EvChargePublisherServiceBundle {
++            cancellation_token: None,
++            context,
++            join_handle: None,
++        }
+     }
+ 
+     // Called when the service bundle is started
+@@ -95,7 +99,9 @@ impl ServiceBundle for EvChargePublisherServiceBundle {
+         let _cancellation_token_clone = cancellation_token.clone();
+ 
+         // get sdv communication context
+-        let comms = Arc::new(SdvComms { context: self.context });
++        let comms = Arc::new(SdvComms {
++            context: self.context,
++        });
+ 
+         // Create a tokio runtime
+         let runtime = tokio::runtime::Builder::new_current_thread()
+@@ -131,7 +137,10 @@ impl ServiceBundle for EvChargePublisherServiceBundle {
+     // Called when the service bundle is stopped
+     fn on_stop(&mut self) {
+         info!("#PNP on_stop {}", SVC_NAME);
+-        self.cancellation_token.as_mut().expect("Must have been created on_start").cancel();
++        self.cancellation_token
++            .as_mut()
++            .expect("Must have been created on_start")
++            .cancel();
+         self.cancellation_token = None;
+         info!("#PNP on_stop_done {}", SVC_NAME);
+     }
+@@ -145,7 +154,12 @@ fn init_log() {
+                 format!(
+                     "[{}] - [{}:{}]: {}",
+                     record.level(),
+-                    record.file().unwrap_or("unknown").split('/').last().unwrap_or("unknown"),
++                    record
++                        .file()
++                        .unwrap_or("unknown")
++                        .split('/')
++                        .last()
++                        .unwrap_or("unknown"),
+                     record.line().unwrap_or(0),
+                     record.args()
+                 )
+@@ -170,8 +184,11 @@ async fn sdv_main(
+         .await
+         .expect("Failed to create EVChargePublisher service bundle");
+ 
++    let nvm_helper_service_bundle = Arc::new(Mutex::new(None));
++
+     // Create a new EVCP manager and receiver
+-    let (evcp_manager_obj, evcp_rx_obj) = EvcpManager::new().expect("Failed to create EcpuManager");
++    let (evcp_manager_obj, evcp_rx_obj) =
++        EvcpManager::new(nvm_helper_service_bundle.clone()).expect("Failed to create EcpuManager");
+ 
+     // EvChargePublisherManagerBundle create
+     let evcp_manager_bundle = EvChargePublisherManagerBundle {
+@@ -182,19 +199,45 @@ async fn sdv_main(
+         ).expect("publication must not be taken at this point"))))
+     };
+ 
+-    /* NVM storage for evcp */
+-    let mut nvm_helper_service_bundle =
+-        NvmHelperServiceBundle::new(Arc::new(SdvComms { context })).await.unwrap();
+-    debug!("nvm_helper_service_bundle for ECPU service initializing");
+-    match nvm_helper_service_bundle.start().await {
+-        Ok(value) => {
+-            debug!("NvmHelperServiceBundle started successfully! {:? }", value);
+-        }
+-        err => {
+-            error!("Failed to start NvmHelperServiceBundle! {:?}", err);
++    let nvm_helper_service_bundle_clone = nvm_helper_service_bundle.clone();
++    let nvm_context = context;
++    tokio::spawn(async move {
++        loop {
++            let mut nvm_bundle = match NvmHelperServiceBundle::new(Arc::new(SdvComms {
++                context: nvm_context,
++            }))
++            .await
++            {
++                Ok(bundle) => bundle,
++                Err(e) => {
++                    error!(
++                        "Failed to create NvmHelperServiceBundle: {:?}. Retrying in 5s.",
++                        e
++                    );
++                    tokio::time::sleep(tokio::time::Duration::from_secs(5)).await;
++                    continue;
++                }
++            };
++
++            debug!("nvm_helper_service_bundle for ECPU service initializing");
++
++            match nvm_bundle.start().await {
++                Ok(value) => {
++                    debug!("NvmHelperServiceBundle started successfully! {:? }", value);
++                    *nvm_helper_service_bundle_clone.lock().await = Some(nvm_bundle);
++                    info!("nvm_helper_service_bundle for ECPU service started");
++                    break; // Exit the loop on success
++                }
++                Err(err) => {
++                    error!(
++                        "{} Failed to start NvmHelperServiceBundle! {:?}. Retrying in 5s.",
++                        SVC_NAME, err
++                    );
++                }
++            }
++            tokio::time::sleep(tokio::time::Duration::from_secs(5)).await;
+         }
+-    }
+-    info!("nvm_helper_service_bundle for ECPU service strated");
++    });
+ 
+     /* Start EVCP Thread... */
+     info!("Starting ECPU thread...");
+@@ -205,7 +248,6 @@ async fn sdv_main(
+             evcp_manager_clone,
+             evcp_manager_bundle.evcp_rx.expect("REASON"),
+             evcp_manager_bundle.evcharge_notification_publisher,
+-            nvm_helper_service_bundle,
+         )
+         .await;
+         debug!("ecpu_thread() completed... ",);
+@@ -218,7 +260,11 @@ async fn sdv_main(
+         Some(sdv_evcp_service_opt_arc.lock().await.take().unwrap());
+ 
+     let sdv_comms_for_manager = Arc::new(SdvComms { context });
+-    let _ = evcp_manager_bundle.evcp_manager.clone().start(sdv_comms_for_manager).await;
++    let _ = evcp_manager_bundle
++        .evcp_manager
++        .clone()
++        .start(sdv_comms_for_manager)
++        .await;
+ 
+     let res_evcp = tokio::join!(evcp_task);
+     if let (Err(e),) = res_evcp {
+diff --git a/src/evcp_test.rs b/src/evcp_test.rs
+index 5be1fe9d0641e7f0fa4eceed7fad702c6e741717..73bee7943caa37be9706c346d94d146bf6b3fc14 100644
+--- a/src/evcp_test.rs
++++ b/src/evcp_test.rs
+@@ -14,15 +14,15 @@ pub mod utils;
+ 
+ #[cfg(test)]
+ mod tests {
+-    use crate::service::evcp_manager::process_authorization_status;
+-    use crate::service::evcp_manager::process_charge_state;
+     use crate::service::evcp_manager::EvcpManager;
+     use crate::service::evcp_manager::EvcpMpsc;
+     use crate::service::evcp_manager::EvcpMpscMsgType;
+-    use crate::service::evcp_manager::process_v2xfailurealert_event;
+-    use crate::service::evcp_manager::process_v2xenergydurabilitywarning_event;
+-    use crate::service::evcp_manager::process_chargingalert_event;
++    use crate::service::evcp_manager::process_authorization_status;
++    use crate::service::evcp_manager::process_charge_state;
+     use crate::service::evcp_manager::process_chargeusocreachablewarning_event;
++    use crate::service::evcp_manager::process_chargingalert_event;
++    use crate::service::evcp_manager::process_v2xenergydurabilitywarning_event;
++    use crate::service::evcp_manager::process_v2xfailurealert_event;
+     use crate::service::evcp_thread;
+     use crate::states::evcp_state::{EvcpState, EvcpStateType, EvcpStateValue};
+     use crate::storage::evcp_storage::read_evcp_state_from_db;
+@@ -34,6 +34,11 @@ mod tests {
+     use oem_vehicle_messages_catalog_ampere_v1::cloud_types::AuthorizationStatusCode;
+     use oem_vehicle_messages_catalog_ampere_v1::ev_charge_notif::EvChargeNotification;
+     use oem_vehicle_messages_catalog_ampere_v1::ev_charge_notif_types::EvChargeNotificationT;
++    use oem_vehicle_messages_catalog_ampere_v1::sdv_common_types::ValueState;
++    use oem_vehicle_messages_catalog_ampere_v1::sdv_energy_high_voltage_charger_alert_topics::ChargeUsocReachableWarning;
++    use oem_vehicle_messages_catalog_ampere_v1::sdv_energy_high_voltage_charger_alert_topics::ChargingAlert;
++    use oem_vehicle_messages_catalog_ampere_v1::sdv_energy_high_voltage_charger_alert_topics::V2xEnergyDurabilityWarning;
++    use oem_vehicle_messages_catalog_ampere_v1::sdv_energy_high_voltage_charger_alert_topics::V2xFailure;
+     use oem_vehicle_messages_catalog_ampere_v1::sdv_energy_high_voltage_charger_alert_types::HvChargingAlertT;
+     use oem_vehicle_messages_catalog_ampere_v1::sdv_energy_high_voltage_charger_alert_types::HvChgUsocReachableT;
+     use oem_vehicle_messages_catalog_ampere_v1::sdv_energy_high_voltage_charger_alert_types::HvV2xEnergyDurabilityWarningT;
+@@ -41,13 +46,8 @@ mod tests {
+     use oem_vehicle_messages_catalog_ampere_v1::sdv_energy_high_voltage_charger_topics::ChargeState;
+     use oem_vehicle_messages_catalog_ampere_v1::sdv_energy_high_voltage_charger_types::HvChgStateT;
+     use oem_vehicle_messages_catalog_ampere_v1::sdv_energy_high_voltage_charger_types::HvV2gServiceStateT;
+-    use oem_vehicle_messages_catalog_ampere_v1::sdv_energy_high_voltage_charger_alert_topics::V2xFailure;
+-    use oem_vehicle_messages_catalog_ampere_v1::sdv_energy_high_voltage_charger_alert_topics::V2xEnergyDurabilityWarning;
+-    use oem_vehicle_messages_catalog_ampere_v1::sdv_energy_high_voltage_charger_alert_topics::ChargingAlert;
+-    use oem_vehicle_messages_catalog_ampere_v1::sdv_energy_high_voltage_charger_alert_topics::ChargeUsocReachableWarning;
+-    use oem_vehicle_messages_catalog_ampere_v1::sdv_common_types::ValueState;
+-    use sdv::comms::id::ServiceFqin;
+     use sdv::comms::ContextRef;
++    use sdv::comms::id::ServiceFqin;
+     use sdv::mw::Communicate;
+     use sdv::mw::LocalComms;
+     use sdv::mw::Publisher;
+@@ -59,43 +59,91 @@ mod tests {
+     use sdv::mw::UnitQuery;
+     use sdv::status::SdvResult;
+     use std::str::FromStr;
+-    use std::sync::mpsc::channel;
+     use std::sync::Arc;
+-    use tokio::sync::mpsc;
++    use std::sync::mpsc::channel;
+     use tokio::sync::Mutex;
++    use tokio::sync::mpsc;
++    use tokio::sync::oneshot;
+     use tokio::task::JoinSet;
+ 
+     #[tokio::test]
+     async fn test_evcp_manager_start() {
+         // Initialize the EvcpManager
+-        let (tx, _rx) = mpsc::channel::<EvcpMpsc>(100);
+-        let evcp_manager =
+-            Arc::new(Mutex::new(EvcpManager::new().expect("Failed to create EvcpManager")));
++        let test_context = SdvComms {
++            context: ContextRef::create(
++                ServiceFqin::from_str(
++                    "local-vm:com.sdv.ampere.pcu_main.connectivity.EVChargePublisher/test1",
++                )
++                .unwrap(),
++            ),
++        };
++
++        binder::ProcessState::start_thread_pool();
++
++        let bundle_result = NvmHelperServiceBundle::new(Arc::new(test_context.clone())).await;
++        assert!(
++            bundle_result.is_ok(),
++            "NvmHelperServiceBundle should initialize with context"
++        );
++        let mut bundle = bundle_result.unwrap();
++        assert!(
++            bundle.start().await.is_ok(),
++            "NvmHelperServiceBundle should start successfully"
++        );
++
++        let nvm_bundle = Arc::new(Mutex::new(Some(bundle)));
++
++        let (mut evcp_manager, _rx) =
++            EvcpManager::new(nvm_bundle).expect("Failed to create EvcpManager");
+ 
+         // Call the start function
+         let sdv_comms = Arc::new(LocalComms::new());
+-        let start_result = evcp_manager.lock().await.0.start(sdv_comms).await;
++        let start_result = evcp_manager.start(sdv_comms).await;
+         assert!(start_result.is_ok(), "EvcpManager start should return Ok");
+     }
+ 
+     #[tokio::test]
+     async fn test_update_auth_state_authorized() {
+         // Setup
+-        let evcp_state = Arc::new(Mutex::new(EvcpState::new()));
+-        let evcp_manager = EvcpManager::new().expect("Failed to create EvcpManager");
+-        let mut evcp_manager_clone = evcp_manager.0.clone();
+-        let (tx, _rx) = mpsc::channel::<EvcpMpsc>(100);
++        let test_context = SdvComms {
++            context: ContextRef::create(
++                ServiceFqin::from_str(
++                    "local-vm:com.sdv.ampere.pcu_main.connectivity.EVChargePublisher/test2",
++                )
++                .unwrap(),
++            ),
++        };
++
++        binder::ProcessState::start_thread_pool();
++
++        let bundle_result = NvmHelperServiceBundle::new(Arc::new(test_context.clone())).await;
++        assert!(
++            bundle_result.is_ok(),
++            "NvmHelperServiceBundle should initialize with context"
++        );
++        let mut bundle = bundle_result.unwrap();
++        assert!(
++            bundle.start().await.is_ok(),
++            "NvmHelperServiceBundle should start successfully"
++        );
++
++        let nvm_bundle = Arc::new(Mutex::new(Some(bundle)));
++        let (mut evcp_manager, _rx) =
++            EvcpManager::new(nvm_bundle).expect("Failed to create EvcpManager");
+ 
+         // Test with authorized status
+         let authorized_status = AuthorizationStatusCode::AUTHORIZATION_STATUS_CODE_AUTHORIZED;
+-        evcp_manager_clone.update_auth_state(authorized_status).await;
++        evcp_manager.update_auth_state(authorized_status).await;
+ 
+         // Verify the state was updated correctly
+-        let lock_guard = evcp_manager_clone.evcp_state.lock().await;
++        let lock_guard = evcp_manager.evcp_state.lock().await;
+         let state_value = lock_guard.get_current_state(EvcpStateType::AuthorizationStatus);
+         match state_value {
+             Some(EvcpStateValue::AuthorizationStatus(status)) => {
+-                assert_eq!(*status, AuthorizationStatusCode::AUTHORIZATION_STATUS_CODE_AUTHORIZED);
++                assert_eq!(
++                    *status,
++                    AuthorizationStatusCode::AUTHORIZATION_STATUS_CODE_AUTHORIZED
++                );
+             }
+             _ => panic!("Expected AuthorizationStatus state value"),
+         }
+@@ -104,17 +152,39 @@ mod tests {
+     #[tokio::test]
+     async fn test_update_auth_state_unauthorized() {
+         // Setup
+-        let evcp_state = Arc::new(Mutex::new(EvcpState::new()));
+-        let evcp_manager = EvcpManager::new().expect("Failed to create EvcpManager");
+-        let mut evcp_manager_clone = evcp_manager.0.clone();
+-        let (tx, _rx) = mpsc::channel::<EvcpMpsc>(100);
++        let test_context = SdvComms {
++            context: ContextRef::create(
++                ServiceFqin::from_str(
++                    "local-vm:com.sdv.ampere.pcu_main.connectivity.EVChargePublisher/test3",
++                )
++                .unwrap(),
++            ),
++        };
++
++        binder::ProcessState::start_thread_pool();
++
++        let bundle_result = NvmHelperServiceBundle::new(Arc::new(test_context.clone())).await;
++        assert!(
++            bundle_result.is_ok(),
++            "NvmHelperServiceBundle should initialize with context"
++        );
++        let mut bundle = bundle_result.unwrap();
++        assert!(
++            bundle.start().await.is_ok(),
++            "NvmHelperServiceBundle should start successfully"
++        );
++
++        let nvm_bundle = Arc::new(Mutex::new(Some(bundle)));
++
++        let (mut evcp_manager, _rx) =
++            EvcpManager::new(nvm_bundle).expect("Failed to create EvcpManager");
+ 
+         // Test with authorized status
+         let authorized_status = AuthorizationStatusCode::AUTHORIZATION_STATUS_CODE_NOT_AUTHORIZED;
+-        evcp_manager_clone.update_auth_state(authorized_status).await;
++        evcp_manager.update_auth_state(authorized_status).await;
+ 
+         // Verify the state was updated correctly
+-        let lock_guard = evcp_manager_clone.evcp_state.lock().await;
++        let lock_guard = evcp_manager.evcp_state.lock().await;
+         let state_value = lock_guard.get_current_state(EvcpStateType::AuthorizationStatus);
+         match state_value {
+             Some(EvcpStateValue::AuthorizationStatus(status)) => {
+@@ -129,10 +199,30 @@ mod tests {
+ 
+     #[tokio::test]
+     async fn test_process_authorization_status() {
+-        let evcp_state = Arc::new(Mutex::new(EvcpState::new()));
+-        let evcp_manager = EvcpManager::new().expect("Failed to create EvcpManager");
+-        let evcp_manager_clone = evcp_manager.0.clone();
+         let (tx, mut rx) = mpsc::channel::<EvcpMpsc>(100);
++        let test_context = SdvComms {
++            context: ContextRef::create(
++                ServiceFqin::from_str(
++                    "local-vm:com.sdv.ampere.pcu_main.connectivity.EVChargePublisher/test4",
++                )
++                .unwrap(),
++            ),
++        };
++
++        binder::ProcessState::start_thread_pool();
++
++        let bundle_result = NvmHelperServiceBundle::new(Arc::new(test_context.clone())).await;
++        assert!(
++            bundle_result.is_ok(),
++            "NvmHelperServiceBundle should initialize with context"
++        );
++        let mut bundle = bundle_result.unwrap();
++        assert!(
++            bundle.start().await.is_ok(),
++            "NvmHelperServiceBundle should start successfully"
++        );
++
++        let nvm_bundle = Arc::new(Mutex::new(Some(bundle)));
+ 
+         // Create a sample AuthorizationStatus
+         let auth_status = AuthorizationStatus {
+@@ -142,10 +232,11 @@ mod tests {
+         };
+ 
+         // Call the function
+-        process_authorization_status(auth_status.clone(), &tx);
++        process_authorization_status(auth_status.clone(), tx.clone(), nvm_bundle);
+ 
+         if let Some(received_msg) = rx.recv().await {
+-            //assert_eq!(received_msg.msg_type, EvcpMpscMsgType::AUTH);
++            assert_eq!(received_msg.msg_type, EvcpMpscMsgType::AUTH);
++            // SAFETY: The `msg_type` is checked to be `AUTH` before accessing the union field.
+             unsafe {
+                 assert_eq!(
+                     received_msg.msg_value.value_auth,
+@@ -161,6 +252,29 @@ mod tests {
+     async fn test_process_charge_status() {
+         // Setup
+         let (tx, mut rx) = mpsc::channel::<EvcpMpsc>(10);
++        let test_context = SdvComms {
++            context: ContextRef::create(
++                ServiceFqin::from_str(
++                    "local-vm:com.sdv.ampere.pcu_main.connectivity.EVChargePublisher/test5",
++                )
++                .unwrap(),
++            ),
++        };
++
++        binder::ProcessState::start_thread_pool();
++
++        let bundle_result = NvmHelperServiceBundle::new(Arc::new(test_context.clone())).await;
++        assert!(
++            bundle_result.is_ok(),
++            "NvmHelperServiceBundle should initialize with context"
++        );
++        let mut bundle = bundle_result.unwrap();
++        assert!(
++            bundle.start().await.is_ok(),
++            "NvmHelperServiceBundle should start successfully"
++        );
++
++        let nvm_bundle = Arc::new(Mutex::new(Some(bundle)));
+ 
+         // Create a sample ChargeState
+         let charge_state = ChargeState {
+@@ -169,10 +283,11 @@ mod tests {
+         };
+ 
+         // Call the function
+-        process_charge_state(charge_state.clone(), &tx);
++        process_charge_state(charge_state.clone(), tx.clone(), nvm_bundle);
+ 
+         // Verify the message was sent
+         if let Some(received_msg) = rx.recv().await {
++            // SAFETY: The `msg_type` is checked to be `CHARGE_STATE` before accessing the union field.
+             unsafe {
+                 assert_eq!(
+                     received_msg.msg_value.value_charge_state,
+@@ -184,19 +299,36 @@ mod tests {
+         }
+     }
+ 
+-    fn setup_manager() -> EvcpManager {
++    #[tokio::test]
++    async fn test_update_v2gservice_state() {
+         let (evcp_tx, _) = tokio::sync::mpsc::channel::<EvcpMpsc>(10);
+-        EvcpManager {
++        let test_context = SdvComms {
++            context: ContextRef::create(
++                ServiceFqin::from_str(
++                    "local-vm:com.sdv.ampere.pcu_main.connectivity.EVChargePublisher/test6",
++                )
++                .unwrap(),
++            ),
++        };
++        binder::ProcessState::start_thread_pool();
++        let bundle_result = NvmHelperServiceBundle::new(Arc::new(test_context.clone())).await;
++        assert!(
++            bundle_result.is_ok(),
++            "NvmHelperServiceBundle should initialize with context"
++        );
++        let mut bundle = bundle_result.unwrap();
++        assert!(
++            bundle.start().await.is_ok(),
++            "NvmHelperServiceBundle should start successfully"
++        );
++        let nvm_bundle = Arc::new(Mutex::new(Some(bundle)));
++        let mut manager = EvcpManager {
+             evcp_tx,
+             evcp_state: Arc::new(Mutex::new(EvcpState::new())),
+             dt_tasks: Arc::new(Mutex::new(tokio::task::JoinSet::new())),
+             ev_charge_publisher_opt_arc: Arc::new(Mutex::new(None)),
+-        }
+-    }
+-
+-    #[tokio::test]
+-    async fn test_update_v2gservice_state() {
+-        let mut manager = setup_manager();
++            nvm_helper_service_bundle: nvm_bundle,
++        };
+         manager
+             .update_v2gservice_state(
+                 HvV2gServiceStateT::HV_V2G_SERVICE_STATE_T_ACTIVATED_AND_WAITING_FOR_RESUME,
+@@ -214,8 +346,37 @@ mod tests {
+ 
+     #[tokio::test]
+     async fn test_update_v2xfailure_state() {
+-        let mut manager = setup_manager();
+-        manager.update_v2xfailure_state(HvV2xFailureT::HV_V2X_FAILURE_T_V2X_SYSTEM_FAILURE).await;
++        let (evcp_tx, _) = tokio::sync::mpsc::channel::<EvcpMpsc>(10);
++        let test_context = SdvComms {
++            context: ContextRef::create(
++                ServiceFqin::from_str(
++                    "local-vm:com.sdv.ampere.pcu_main.connectivity.EVChargePublisher/test7",
++                )
++                .unwrap(),
++            ),
++        };
++        binder::ProcessState::start_thread_pool();
++        let bundle_result = NvmHelperServiceBundle::new(Arc::new(test_context.clone())).await;
++        assert!(
++            bundle_result.is_ok(),
++            "NvmHelperServiceBundle should initialize with context"
++        );
++        let mut bundle = bundle_result.unwrap();
++        assert!(
++            bundle.start().await.is_ok(),
++            "NvmHelperServiceBundle should start successfully"
++        );
++        let nvm_bundle = Arc::new(Mutex::new(Some(bundle)));
++        let mut manager = EvcpManager {
++            evcp_tx,
++            evcp_state: Arc::new(Mutex::new(EvcpState::new())),
++            dt_tasks: Arc::new(Mutex::new(tokio::task::JoinSet::new())),
++            ev_charge_publisher_opt_arc: Arc::new(Mutex::new(None)),
++            nvm_helper_service_bundle: nvm_bundle,
++        };
++        manager
++            .update_v2xfailure_state(HvV2xFailureT::HV_V2X_FAILURE_T_V2X_SYSTEM_FAILURE)
++            .await;
+         let lock = manager.evcp_state.lock().await;
+         let state = lock.get_current_state(EvcpStateType::V2XFailureAlert);
+         assert_eq!(
+@@ -228,7 +389,34 @@ mod tests {
+ 
+     #[tokio::test]
+     async fn test_update_v2xenergydurabilitywarning_state() {
+-        let mut manager = setup_manager();
++        let (evcp_tx, _) = tokio::sync::mpsc::channel::<EvcpMpsc>(10);
++        let test_context = SdvComms {
++            context: ContextRef::create(
++                ServiceFqin::from_str(
++                    "local-vm:com.sdv.ampere.pcu_main.connectivity.EVChargePublisher/test8",
++                )
++                .unwrap(),
++            ),
++        };
++        binder::ProcessState::start_thread_pool();
++        let bundle_result = NvmHelperServiceBundle::new(Arc::new(test_context.clone())).await;
++        assert!(
++            bundle_result.is_ok(),
++            "NvmHelperServiceBundle should initialize with context"
++        );
++        let mut bundle = bundle_result.unwrap();
++        assert!(
++            bundle.start().await.is_ok(),
++            "NvmHelperServiceBundle should start successfully"
++        );
++        let nvm_bundle = Arc::new(Mutex::new(Some(bundle)));
++        let mut manager = EvcpManager {
++            evcp_tx,
++            evcp_state: Arc::new(Mutex::new(EvcpState::new())),
++            dt_tasks: Arc::new(Mutex::new(tokio::task::JoinSet::new())),
++            ev_charge_publisher_opt_arc: Arc::new(Mutex::new(None)),
++            nvm_helper_service_bundle: nvm_bundle,
++        };
+         manager
+             .update_v2xenergydurabilitywarning_state(
+                 HvV2xEnergyDurabilityWarningT::HV_V2X_ENERGY_DURABILITY_WARNING_T_INHIBITION_LEVEL1,
+@@ -246,7 +434,34 @@ mod tests {
+ 
+     #[tokio::test]
+     async fn test_update_chargingalert_state() {
+-        let mut manager = setup_manager();
++        let (evcp_tx, _) = tokio::sync::mpsc::channel::<EvcpMpsc>(10);
++        let test_context = SdvComms {
++            context: ContextRef::create(
++                ServiceFqin::from_str(
++                    "local-vm:com.sdv.ampere.pcu_main.connectivity.EVChargePublisher/test9",
++                )
++                .unwrap(),
++            ),
++        };
++        binder::ProcessState::start_thread_pool();
++        let bundle_result = NvmHelperServiceBundle::new(Arc::new(test_context.clone())).await;
++        assert!(
++            bundle_result.is_ok(),
++            "NvmHelperServiceBundle should initialize with context"
++        );
++        let mut bundle = bundle_result.unwrap();
++        assert!(
++            bundle.start().await.is_ok(),
++            "NvmHelperServiceBundle should start successfully"
++        );
++        let nvm_bundle = Arc::new(Mutex::new(Some(bundle)));
++        let mut manager = EvcpManager {
++            evcp_tx,
++            evcp_state: Arc::new(Mutex::new(EvcpState::new())),
++            dt_tasks: Arc::new(Mutex::new(tokio::task::JoinSet::new())),
++            ev_charge_publisher_opt_arc: Arc::new(Mutex::new(None)),
++            nvm_helper_service_bundle: nvm_bundle,
++        };
+         manager
+             .update_chargingalert_state(HvChargingAlertT::HV_CHARGING_ALERT_T_CHARGE_FAILURE)
+             .await;
+@@ -262,7 +477,34 @@ mod tests {
+ 
+     #[tokio::test]
+     async fn test_update_chargeusocreachablewarning_state() {
+-        let mut manager = setup_manager();
++        let (evcp_tx, _) = tokio::sync::mpsc::channel::<EvcpMpsc>(10);
++        let test_context = SdvComms {
++            context: ContextRef::create(
++                ServiceFqin::from_str(
++                    "local-vm:com.sdv.ampere.pcu_main.connectivity.EVChargePublisher/test10",
++                )
++                .unwrap(),
++            ),
++        };
++        binder::ProcessState::start_thread_pool();
++        let bundle_result = NvmHelperServiceBundle::new(Arc::new(test_context.clone())).await;
++        assert!(
++            bundle_result.is_ok(),
++            "NvmHelperServiceBundle should initialize with context"
++        );
++        let mut bundle = bundle_result.unwrap();
++        assert!(
++            bundle.start().await.is_ok(),
++            "NvmHelperServiceBundle should start successfully"
++        );
++        let nvm_bundle = Arc::new(Mutex::new(Some(bundle)));
++        let mut manager = EvcpManager {
++            evcp_tx,
++            evcp_state: Arc::new(Mutex::new(EvcpState::new())),
++            dt_tasks: Arc::new(Mutex::new(tokio::task::JoinSet::new())),
++            ev_charge_publisher_opt_arc: Arc::new(Mutex::new(None)),
++            nvm_helper_service_bundle: nvm_bundle,
++        };
+         manager
+             .update_chargeusocreachablewarning_state(
+                 HvChgUsocReachableT::HV_CHG_USOC_REACHABLE_T_ALERT,
+@@ -309,7 +551,28 @@ mod tests {
+     #[tokio::test]
+     async fn test_handle_charge_state_transition_from_waiting_to_in_progress() {
+         // Setup
+-        let (manager, _) = EvcpManager::new().unwrap();
++        let test_context = SdvComms {
++            context: ContextRef::create(
++                ServiceFqin::from_str(
++                    "local-vm:com.sdv.ampere.pcu_main.connectivity.EVChargePublisher/test20",
++                )
++                .unwrap(),
++            ),
++        };
++        binder::ProcessState::start_thread_pool();
++        let bundle_result = NvmHelperServiceBundle::new(Arc::new(test_context.clone())).await;
++        assert!(
++            bundle_result.is_ok(),
++            "NvmHelperServiceBundle should initialize with context"
++        );
++        let mut bundle = bundle_result.unwrap();
++        assert!(
++            bundle.start().await.is_ok(),
++            "NvmHelperServiceBundle should start successfully"
++        );
++        let nvm_bundle = Arc::new(Mutex::new(Some(bundle)));
++
++        let (manager, _) = EvcpManager::new(nvm_bundle).unwrap();
+         let comms = Arc::new(LocalComms::new());
+         // Set initial state
+         manager.evcp_state.lock().await.update_state(
+@@ -339,7 +602,9 @@ mod tests {
+         .await;
+         let charge_state_publisher_unit = Arc::new(Mutex::new(Some(charge_state_publisher)));
+         // Call the method
+-        let result = manager.handle_charge_state_transition(charge_state_publisher_unit).await;
++        let result = manager
++            .handle_charge_state_transition(charge_state_publisher_unit)
++            .await;
+         assert!(result.is_ok());
+     }
+ 
+@@ -359,7 +624,10 @@ mod tests {
+         let value = state.get_current_state(EvcpStateType::AuthorizationStatus);
+         match value {
+             Some(EvcpStateValue::AuthorizationStatus(status)) => {
+-                assert_eq!(*status, AuthorizationStatusCode::AUTHORIZATION_STATUS_CODE_AUTHORIZED);
++                assert_eq!(
++                    *status,
++                    AuthorizationStatusCode::AUTHORIZATION_STATUS_CODE_AUTHORIZED
++                );
+             }
+             _ => panic!("Expected AuthorizationStatus state value"),
+         }
+@@ -398,30 +666,59 @@ mod tests {
+             _ => panic!("Expected ChargeState previous value"),
+         }
+     }
+-    
++
+     #[tokio::test]
+     async fn test_evcp_state_default() {
+         let state = EvcpState::default();
+ 
+         // Verify that current_state and previous_state are empty
+-        assert!(state.current_state.is_empty(), "Expected current_state to be empty");
+-        assert!(state.previous_state.is_empty(), "Expected previous_state to be empty");
++        assert!(
++            state.current_state.is_empty(),
++            "Expected current_state to be empty"
++        );
++        assert!(
++            state.previous_state.is_empty(),
++            "Expected previous_state to be empty"
++        );
+     }
+ 
+     #[tokio::test]
+     async fn test_process_v2xfailurealert_event() {
+         let (tx, mut rx) = mpsc::channel::<EvcpMpsc>(10);
+ 
++        // Properly initialize the NVM bundle for this test
++        let test_context = SdvComms {
++            context: ContextRef::create(
++                ServiceFqin::from_str(
++                    "local-vm:com.sdv.ampere.pcu_main.connectivity.EVChargePublisher/test14",
++                )
++                .unwrap(),
++            ),
++        };
++        binder::ProcessState::start_thread_pool();
++        let bundle_result = NvmHelperServiceBundle::new(Arc::new(test_context.clone())).await;
++        assert!(
++            bundle_result.is_ok(),
++            "NvmHelperServiceBundle should initialize with context"
++        );
++        let mut bundle = bundle_result.unwrap();
++        assert!(
++            bundle.start().await.is_ok(),
++            "NvmHelperServiceBundle should start successfully"
++        );
++        let nvm_bundle = Arc::new(Mutex::new(Some(bundle)));
++
+         let data = V2xFailure {
+             value: HvV2xFailureT::HV_V2X_FAILURE_T_V2X_SYSTEM_FAILURE.into(),
+             special_fields: Default::default(),
+             value_state: ValueState::VALUE_STATE_VALID.into(),
+         };
+ 
+-        process_v2xfailurealert_event(data, &tx);
++        process_v2xfailurealert_event(data, tx.clone(), nvm_bundle);
+ 
+         let msg = rx.recv().await.expect("Expected a message");
+         assert_eq!(msg.msg_type, EvcpMpscMsgType::SUBSCRIBE_V2XFAILURE_DATA);
++        // SAFETY: The `msg_type` is checked before accessing the union field.
+         unsafe {
+             assert_eq!(
+                 msg.msg_value.value_v2xfailurealert_event,
+@@ -433,17 +730,43 @@ mod tests {
+     #[tokio::test]
+     async fn test_process_v2xenergydurabilitywarning_event() {
+         let (tx, mut rx) = mpsc::channel::<EvcpMpsc>(10);
++        let test_context = SdvComms {
++            context: ContextRef::create(
++                ServiceFqin::from_str(
++                    "local-vm:com.sdv.ampere.pcu_main.connectivity.EVChargePublisher/test17",
++                )
++                .unwrap(),
++            ),
++        };
++        binder::ProcessState::start_thread_pool();
++        let bundle_result = NvmHelperServiceBundle::new(Arc::new(test_context.clone())).await;
++        assert!(
++            bundle_result.is_ok(),
++            "NvmHelperServiceBundle should initialize with context"
++        );
++        let mut bundle = bundle_result.unwrap();
++        assert!(
++            bundle.start().await.is_ok(),
++            "NvmHelperServiceBundle should start successfully"
++        );
++        let nvm_bundle = Arc::new(Mutex::new(Some(bundle)));
+ 
+         let data = V2xEnergyDurabilityWarning {
+-            value: HvV2xEnergyDurabilityWarningT::HV_V2X_ENERGY_DURABILITY_WARNING_T_INHIBITION_LEVEL1.into(),
++            value:
++                HvV2xEnergyDurabilityWarningT::HV_V2X_ENERGY_DURABILITY_WARNING_T_INHIBITION_LEVEL1
++                    .into(),
+             special_fields: Default::default(),
+             value_state: ValueState::VALUE_STATE_VALID.into(),
+         };
+ 
+-        process_v2xenergydurabilitywarning_event(data, &tx);
++        process_v2xenergydurabilitywarning_event(data, tx.clone(), nvm_bundle);
+ 
+         let msg = rx.recv().await.expect("Expected a message");
+-        assert_eq!(msg.msg_type, EvcpMpscMsgType::SUBSCRIBE_V2XENERGYDURABILITYWARNING_DATA);
++        assert_eq!(
++            msg.msg_type,
++            EvcpMpscMsgType::SUBSCRIBE_V2XENERGYDURABILITYWARNING_DATA
++        );
++        // SAFETY: The `msg_type` is checked before accessing the union field.
+         unsafe {
+             assert_eq!(
+                 msg.msg_value.value_v2xenergydurabilitywarning_event,
+@@ -455,6 +778,26 @@ mod tests {
+     #[tokio::test]
+     async fn test_process_chargingalert_event() {
+         let (tx, mut rx) = mpsc::channel::<EvcpMpsc>(10);
++        let test_context = SdvComms {
++            context: ContextRef::create(
++                ServiceFqin::from_str(
++                    "local-vm:com.sdv.ampere.pcu_main.connectivity.EVChargePublisher/test18",
++                )
++                .unwrap(),
++            ),
++        };
++        binder::ProcessState::start_thread_pool();
++        let bundle_result = NvmHelperServiceBundle::new(Arc::new(test_context.clone())).await;
++        assert!(
++            bundle_result.is_ok(),
++            "NvmHelperServiceBundle should initialize with context"
++        );
++        let mut bundle = bundle_result.unwrap();
++        assert!(
++            bundle.start().await.is_ok(),
++            "NvmHelperServiceBundle should start successfully"
++        );
++        let nvm_bundle = Arc::new(Mutex::new(Some(bundle)));
+ 
+         let data = ChargingAlert {
+             value: HvChargingAlertT::HV_CHARGING_ALERT_T_CHARGE_FAILURE.into(),
+@@ -462,10 +805,11 @@ mod tests {
+             value_state: ValueState::VALUE_STATE_VALID.into(),
+         };
+ 
+-        process_chargingalert_event(data, &tx);
++        process_chargingalert_event(data, tx.clone(), nvm_bundle);
+ 
+         let msg = rx.recv().await.expect("Expected a message");
+         assert_eq!(msg.msg_type, EvcpMpscMsgType::SUBSCRIBE_CHARGINGALERT_DATA);
++        // SAFETY: The `msg_type` is checked before accessing the union field.
+         unsafe {
+             assert_eq!(
+                 msg.msg_value.value_chargingalert_event,
+@@ -477,6 +821,26 @@ mod tests {
+     #[tokio::test]
+     async fn test_process_chargeusocreachablewarning_event() {
+         let (tx, mut rx) = mpsc::channel::<EvcpMpsc>(10);
++        let test_context = SdvComms {
++            context: ContextRef::create(
++                ServiceFqin::from_str(
++                    "local-vm:com.sdv.ampere.pcu_main.connectivity.EVChargePublisher/test19",
++                )
++                .unwrap(),
++            ),
++        };
++        binder::ProcessState::start_thread_pool();
++        let bundle_result = NvmHelperServiceBundle::new(Arc::new(test_context.clone())).await;
++        assert!(
++            bundle_result.is_ok(),
++            "NvmHelperServiceBundle should initialize with context"
++        );
++        let mut bundle = bundle_result.unwrap();
++        assert!(
++            bundle.start().await.is_ok(),
++            "NvmHelperServiceBundle should start successfully"
++        );
++        let nvm_bundle = Arc::new(Mutex::new(Some(bundle)));
+ 
+         let data = ChargeUsocReachableWarning {
+             value: HvChgUsocReachableT::HV_CHG_USOC_REACHABLE_T_ALERT.into(),
+@@ -484,10 +848,14 @@ mod tests {
+             value_state: ValueState::VALUE_STATE_VALID.into(),
+         };
+ 
+-        process_chargeusocreachablewarning_event(data, &tx);
++        process_chargeusocreachablewarning_event(data, tx.clone(), nvm_bundle);
+ 
+         let msg = rx.recv().await.expect("Expected a message");
+-        assert_eq!(msg.msg_type, EvcpMpscMsgType::SUBSCRIBE_CHARGEUSOCREACHABLEWARNING_DATA);
++        assert_eq!(
++            msg.msg_type,
++            EvcpMpscMsgType::SUBSCRIBE_CHARGEUSOCREACHABLEWARNING_DATA
++        );
++        // SAFETY: The `msg_type` is checked before accessing the union field.
+         unsafe {
+             assert_eq!(
+                 msg.msg_value.value_chargeusocreachablewarning_event,
+@@ -505,36 +873,50 @@ mod tests {
+         use oem_vehicle_messages_catalog_ampere_v1::cloud_types::AuthorizationStatusCode;
+         use sdv::mw::LocalComms;
+         use std::sync::Arc;
+-        use tokio::sync::{mpsc, Mutex};
++        use tokio::sync::{Mutex, mpsc, oneshot};
+ 
+         // Setup EvcpManager
+-        let (evcp_tx, evcp_rx) = mpsc::channel::<EvcpMpsc>(10);
+-        let evcp_manager = EvcpManager {
+-            evcp_tx,
+-            evcp_state: Arc::new(Mutex::new(EvcpState::new())),
+-            dt_tasks: Arc::new(Mutex::new(tokio::task::JoinSet::new())),
+-            ev_charge_publisher_opt_arc: Arc::new(Mutex::new(None)),
++        let test_context = SdvComms {
++            context: ContextRef::create(
++                ServiceFqin::from_str(
++                    "local-vm:com.sdv.ampere.pcu_main.connectivity.EVChargePublisher/test15",
++                )
++                .unwrap(),
++            ),
+         };
++        binder::ProcessState::start_thread_pool();
++        let bundle_result = NvmHelperServiceBundle::new(Arc::new(test_context.clone())).await;
++        assert!(
++            bundle_result.is_ok(),
++            "NvmHelperServiceBundle should initialize with context"
++        );
++        let mut bundle = bundle_result.unwrap();
++        assert!(
++            bundle.start().await.is_ok(),
++            "NvmHelperServiceBundle should start successfully"
++        );
++        let nvm_bundle = Arc::new(Mutex::new(Some(bundle)));
++
++        let (evcp_manager, evcp_rx) = EvcpManager::new(nvm_bundle).unwrap();
+ 
+         // Setup dependencies
+         let evcharge_notification_publisher = Arc::new(Mutex::new(None));
+-        let comms = Arc::new(LocalComms::new());
+-        let nvm_helper_service_bundle = NvmHelperServiceBundle::new(comms.clone()).await.unwrap();
+ 
+         // Spawn the evcp_thread
+         let handle = tokio::spawn(evcp_thread(
+             evcp_manager.clone(),
+             evcp_rx,
+             evcharge_notification_publisher.clone(),
+-            nvm_helper_service_bundle,
+         ));
+ 
+         // Send an AUTH message
++        let (resp_tx, resp_rx) = oneshot::channel();
+         let msg = EvcpMpsc {
+             msg_type: EvcpMpscMsgType::AUTH,
+             msg_value: EvcpMpscValue {
+                 value_auth: AuthorizationStatusCode::AUTHORIZATION_STATUS_CODE_AUTHORIZED,
+             },
++            responder: Some(resp_tx),
+         };
+         evcp_manager.evcp_tx.send(msg).await.unwrap();
+ 
+@@ -546,17 +928,22 @@ mod tests {
+         let state = guard.get_current_state(EvcpStateType::AuthorizationStatus);
+         match state {
+             Some(EvcpStateValue::AuthorizationStatus(v)) => {
+-                assert_eq!(*v, AuthorizationStatusCode::AUTHORIZATION_STATUS_CODE_AUTHORIZED)
++                assert_eq!(
++                    *v,
++                    AuthorizationStatusCode::AUTHORIZATION_STATUS_CODE_AUTHORIZED
++                )
+             }
+             _ => panic!("Authorization state not updated correctly!"),
+         }
+ 
+         // Clean up: stop the thread
++        let (stop_resp_tx, _stop_resp_rx) = oneshot::channel();
+         let stop_msg = EvcpMpsc {
+             msg_type: EvcpMpscMsgType::STOP_SERVCE,
+             msg_value: EvcpMpscValue {
+                 value_auth: AuthorizationStatusCode::AUTHORIZATION_STATUS_CODE_UNSPECIFIED,
+             },
++            responder: Some(stop_resp_tx),
+         };
+         evcp_manager.evcp_tx.send(stop_msg).await.unwrap();
+ 
+@@ -564,4 +951,65 @@ mod tests {
+         let result = tokio::time::timeout(std::time::Duration::from_secs(5), handle).await;
+         assert!(result.is_ok(), "evcp_thread did not exit cleanly");
+     }
++
++    #[tokio::test]
++    async fn test_store_and_read_evcp_state_from_db() {
++        // 1. Setup the NVM bundle
++        let test_context = SdvComms {
++            context: ContextRef::create(
++                ServiceFqin::from_str(
++                    "local-vm:com.sdv.ampere.pcu_main.connectivity.EVChargePublisher/test16",
++                )
++                .unwrap(),
++            ),
++        };
++        binder::ProcessState::start_thread_pool();
++        let bundle_result = NvmHelperServiceBundle::new(Arc::new(test_context.clone())).await;
++        assert!(
++            bundle_result.is_ok(),
++            "NvmHelperServiceBundle should initialize with context"
++        );
++        let mut bundle = bundle_result.unwrap();
++        assert!(
++            bundle.start().await.is_ok(),
++            "NvmHelperServiceBundle should start successfully"
++        );
++
++        // 2. Define the state to store
++        let charge_state_to_store = HvChgStateT::HV_CHG_STATE_T_CHARGE_IN_PROGRESS;
++        let v2g_state_to_store =
++            HvV2gServiceStateT::HV_V2G_SERVICE_STATE_T_ACTIVATED_AND_WAITING_FOR_RESUME;
++        let v2x_warning_to_store =
++            HvV2xEnergyDurabilityWarningT::HV_V2X_ENERGY_DURABILITY_WARNING_T_INHIBITION_LEVEL1;
++
++        // 3. Store the state
++        store_evcp_state_to_db(
++            &mut bundle,
++            charge_state_to_store,
++            v2g_state_to_store,
++            v2x_warning_to_store,
++        )
++        .await;
++
++        // 4. Read the state back
++        let read_result = read_evcp_state_from_db(&mut bundle).await;
++        assert!(read_result.is_ok(), "Should successfully read the state");
++        let read_data = read_result.unwrap();
++
++        // 5. Verify the read state
++        assert_eq!(
++            read_data.ev_charge_status.enum_value_or_default(),
++            charge_state_to_store
++        );
++        assert_eq!(
++            read_data.v2g_service_state.enum_value_or_default(),
++            v2g_state_to_store
++        );
++        assert_eq!(
++            read_data
++                .v2x_energy_durability_warning
++                .enum_value_or_default(),
++            v2x_warning_to_store
++        );
++    }
+ }
+diff --git a/src/service/evcp_manager.rs b/src/service/evcp_manager.rs
+index d13988432f942f07ff094a45be98113844c02408..bc39f86e9b125f28a735a4a2a042c032f92bfe06 100644
+--- a/src/service/evcp_manager.rs
++++ b/src/service/evcp_manager.rs
+@@ -9,6 +9,8 @@
+ //! The `EvcpManager` manages the EV Charge Publisher service, including subscribing to various
+ //! vehicle EE notifications, processing incoming data, and handling state transitions.
+ 
++#![allow(clippy::too_many_arguments)]
++
+ // Standard Library Imports
+ use std::fmt::Debug;
+ use std::sync::Arc;
+@@ -17,8 +19,9 @@ use std::sync::Arc;
+ use futures::StreamExt;
+ use protobuf::EnumOrUnknown;
+ use tokio::sync::{
+-    mpsc::{channel, Receiver, Sender},
+     Mutex,
++    mpsc::{Receiver, Sender, channel},
++    oneshot,
+ };
+ use tokio::task::JoinSet;
+ 
+@@ -27,9 +30,9 @@ use sdv::{
+     status::{SdvResult, SdvStatus, SdvStatusCode},
+ };
+ 
+-use sdv_mw_rs_com_sdv_ampere_pcu_main_connectivity_ev_charge_publisher::subscriber;
+ use sdv_mw_rs_com_sdv_ampere_pcu_main_connectivity_ev_charge_publisher::EVChargePublisher;
+ use sdv_mw_rs_com_sdv_ampere_pcu_main_connectivity_ev_charge_publisher::UnitType;
++use sdv_mw_rs_com_sdv_ampere_pcu_main_connectivity_ev_charge_publisher::subscriber;
+ 
+ use oem_vehicle_messages_catalog_ampere_v1::cloud::AuthorizationStatus;
+ use oem_vehicle_messages_catalog_ampere_v1::cloud_types::AuthorizationStatusCode;
+@@ -70,6 +73,7 @@ use sdv::mw::UnitQuery;
+ pub struct EvcpMpsc {
+     pub msg_type: EvcpMpscMsgType,
+     pub msg_value: EvcpMpscValue,
++    pub responder: Option<oneshot::Sender<bool>>,
+ }
+ 
+ /// Union representing different types of values that can be sent via the EVCP MPSC channel.
+@@ -109,12 +113,15 @@ pub struct EvcpManager {
+     pub evcp_state: Arc<Mutex<EvcpState>>,
+     pub dt_tasks: Arc<Mutex<JoinSet<()>>>,
+     pub ev_charge_publisher_opt_arc: Arc<Mutex<Option<EVChargePublisher>>>,
++    pub nvm_helper_service_bundle: Arc<Mutex<Option<NvmHelperServiceBundle>>>,
+ }
+ 
+ /// Implementation of the `EvcpManager` struct, which manages the EV Charge Publisher service.
+ impl EvcpManager {
+     /// Creates a new `EvcpManager` instance.
+-    pub fn new() -> Result<(Self, Receiver<EvcpMpsc>), SdvStatus> {
++    pub fn new(
++        nvm_helper_service_bundle: Arc<Mutex<Option<NvmHelperServiceBundle>>>,
++    ) -> Result<(Self, Receiver<EvcpMpsc>), SdvStatus> {
+         debug!(
+             "new() thread id: {:?} & name: {}",
+             std::thread::current().id(),
+@@ -128,6 +135,7 @@ impl EvcpManager {
+             evcp_state: Arc::new(Mutex::new(EvcpState::new())),
+             dt_tasks: Arc::new(Mutex::new(JoinSet::new())),
+             ev_charge_publisher_opt_arc: Arc::new(Mutex::new(None)),
++            nvm_helper_service_bundle,
+         };
+ 
+         Ok((manager, evcp_rx))
+@@ -156,17 +164,22 @@ impl EvcpManager {
+             std::thread::current().name().unwrap_or("Unnamed Thread")
+         );
+         ///@req 616845: Initialization for EV charge notifications
+-        debug!("Restoring the data");
+-        self.restore_data().await;
+-        info!("Checking ecpu_state after restore: {:?}", self.evcp_state);
++        debug!("Spawning background task for restoring data from NVM");
++        let manager_clone = self.clone();
++        tokio::spawn(async move {
++            manager_clone.restore_data().await;
++        });
++
++        info!("Subscriptions are being set up while NVM restore runs in background.");
+ 
+         // Subscribe to the AuthorizationStatus topic...
+ 
+         let sdv_comms_clone = sdv_comms.clone();
+         let mut dt_tasks = self.dt_tasks.lock().await;
+         let evcp_tx_clone_for_auth = self.evcp_tx.clone();
++        let nvm_helper_service_bundle_clone = self.nvm_helper_service_bundle.clone();
+         dt_tasks.spawn(async move {
+-            mw_observer_thread::<AuthorizationStatus, EvcpMpsc>(
++            mw_observer_thread(
+                 sdv_comms_clone,
+                 PACKAGE_SOMEIP,
+                 BUNDLE_SOMEIP,
+@@ -174,6 +187,7 @@ impl EvcpManager {
+                 evcp_tx_clone_for_auth,
+                 process_authorization_status,
+                 process_authorization_status_removed,
++                nvm_helper_service_bundle_clone,
+             )
+             .await;
+         });
+@@ -181,8 +195,9 @@ impl EvcpManager {
+         // Subscribe to the ChargeState topic...
+         let sdv_comms_clone = sdv_comms.clone();
+         let evcp_tx_clone_for_charge_state = self.evcp_tx.clone();
++        let nvm_helper_service_bundle_clone = self.nvm_helper_service_bundle.clone();
+         dt_tasks.spawn(async move {
+-            mw_observer_thread::<ChargeState, EvcpMpsc>(
++            mw_observer_thread(
+                 sdv_comms_clone,
+                 PACKAGE_SOMEIP,
+                 BUNDLE_SOMEIP,
+@@ -190,6 +205,7 @@ impl EvcpManager {
+                 evcp_tx_clone_for_charge_state,
+                 process_charge_state,
+                 process_ev_topic_removed,
++                nvm_helper_service_bundle_clone,
+             )
+             .await;
+         });
+@@ -197,8 +213,9 @@ impl EvcpManager {
+         // Subscibe to vehicle ee V2gServiceState...
+         let sdv_comms_clone = sdv_comms.clone();
+         let evcp_tx_clone_for_v2g_service_state = self.evcp_tx.clone();
++        let nvm_helper_service_bundle_clone = self.nvm_helper_service_bundle.clone();
+         dt_tasks.spawn(async move {
+-            mw_observer_thread::<V2gServiceState, EvcpMpsc>(
++            mw_observer_thread(
+                 sdv_comms_clone,
+                 PACKAGE_SOMEIP,
+                 BUNDLE_SOMEIP,
+@@ -206,6 +223,7 @@ impl EvcpManager {
+                 evcp_tx_clone_for_v2g_service_state,
+                 process_v2gservice_state,
+                 process_ev_topic_removed,
++                nvm_helper_service_bundle_clone,
+             )
+             .await;
+         });
+@@ -213,8 +231,9 @@ impl EvcpManager {
+         // Subscribe to vehicle ee V2xFailure...
+         let evcp_tx_clone_for_v2x_failure = self.evcp_tx.clone();
+         let sdv_comms_clone = sdv_comms.clone();
++        let nvm_helper_service_bundle_clone = self.nvm_helper_service_bundle.clone();
+         dt_tasks.spawn(async move {
+-            mw_observer_thread::<V2xFailure, EvcpMpsc>(
++            mw_observer_thread(
+                 sdv_comms_clone,
+                 PACKAGE_SOMEIP,
+                 BUNDLE_SOMEIP,
+@@ -222,6 +241,7 @@ impl EvcpManager {
+                 evcp_tx_clone_for_v2x_failure,
+                 process_v2xfailurealert_event,
+                 process_ev_topic_removed,
++                nvm_helper_service_bundle_clone,
+             )
+             .await;
+         });
+@@ -229,8 +249,9 @@ impl EvcpManager {
+         // Subscibe to vehicle ee V2xEnergyDurabilityWarning...
+         let evcp_tx_clone_for_v2x_energy_durability_warning = self.evcp_tx.clone();
+         let sdv_comms_clone = sdv_comms.clone();
++        let nvm_helper_service_bundle_clone = self.nvm_helper_service_bundle.clone();
+         dt_tasks.spawn(async move {
+-            mw_observer_thread::<V2xEnergyDurabilityWarning, EvcpMpsc>(
++            mw_observer_thread(
+                 sdv_comms_clone,
+                 PACKAGE_SOMEIP,
+                 BUNDLE_SOMEIP,
+@@ -238,6 +259,7 @@ impl EvcpManager {
+                 evcp_tx_clone_for_v2x_energy_durability_warning,
+                 process_v2xenergydurabilitywarning_event,
+                 process_ev_topic_removed,
++                nvm_helper_service_bundle_clone,
+             )
+             .await;
+         });
+@@ -245,8 +267,9 @@ impl EvcpManager {
+         // Subscribe to vehicle ee ChargingAlert...
+         let evcp_tx_clone_for_charging_alert = self.evcp_tx.clone();
+         let sdv_comms_clone = sdv_comms.clone();
++        let nvm_helper_service_bundle_clone = self.nvm_helper_service_bundle.clone();
+         dt_tasks.spawn(async move {
+-            mw_observer_thread::<ChargingAlert, EvcpMpsc>(
++            mw_observer_thread(
+                 sdv_comms_clone,
+                 PACKAGE_SOMEIP,
+                 BUNDLE_SOMEIP,
+@@ -254,6 +277,7 @@ impl EvcpManager {
+                 evcp_tx_clone_for_charging_alert,
+                 process_chargingalert_event,
+                 process_ev_topic_removed,
++                nvm_helper_service_bundle_clone,
+             )
+             .await;
+         });
+@@ -261,8 +285,9 @@ impl EvcpManager {
+         // Subscribe to vehicle ee ChargeUsocReachableWarning...
+         let evcp_tx_clone_for_charge_usoc_reachable_warning = self.evcp_tx.clone();
+         let sdv_comms_clone = sdv_comms.clone();
++        let nvm_helper_service_bundle_clone = self.nvm_helper_service_bundle.clone();
+         dt_tasks.spawn(async move {
+-            mw_observer_thread::<ChargeUsocReachableWarning, EvcpMpsc>(
++            mw_observer_thread(
+                 sdv_comms_clone,
+                 PACKAGE_SOMEIP,
+                 BUNDLE_SOMEIP,
+@@ -270,6 +295,7 @@ impl EvcpManager {
+                 evcp_tx_clone_for_charge_usoc_reachable_warning,
+                 process_chargeusocreachablewarning_event,
+                 process_ev_topic_removed,
++                nvm_helper_service_bundle_clone,
+             )
+             .await;
+         });
+@@ -294,29 +320,29 @@ impl EvcpManager {
+     pub async fn update_charge_state(&mut self, value: HvChgStateT) {
+         ///@req 616863: Set "EV Charge status" when receiving {ChargeState}
+         info!("update_charge_state value: {:?}", value);
+-        self.evcp_state
+-            .lock()
+-            .await
+-            .update_state(EvcpStateType::ChargeState, EvcpStateValue::ChargeState(value));
++        self.evcp_state.lock().await.update_state(
++            EvcpStateType::ChargeState,
++            EvcpStateValue::ChargeState(value),
++        );
+     }
+ 
+     /// Updates the V2G service state with the given value.
+     pub async fn update_v2gservice_state(&mut self, value: HvV2gServiceStateT) {
+         ///@req 616860: Set "V2G Service state" when receiving {V2GServiceState}
+         info!("update_charge_state value: {:?}", value);
+-        self.evcp_state
+-            .lock()
+-            .await
+-            .update_state(EvcpStateType::V2GServiceState, EvcpStateValue::V2GServiceState(value));
++        self.evcp_state.lock().await.update_state(
++            EvcpStateType::V2GServiceState,
++            EvcpStateValue::V2GServiceState(value),
++        );
+     }
+ 
+     /// Updates the V2X failure state with the given value.
+     pub async fn update_v2xfailure_state(&mut self, value: HvV2xFailureT) {
+         info!("update_charge_state value: {:?}", value);
+-        self.evcp_state
+-            .lock()
+-            .await
+-            .update_state(EvcpStateType::V2XFailureAlert, EvcpStateValue::V2XFailureAlert(value));
++        self.evcp_state.lock().await.update_state(
++            EvcpStateType::V2XFailureAlert,
++            EvcpStateValue::V2XFailureAlert(value),
++        );
+     }
+ 
+     /// Updates the v2x energydurabilitywarning with the given value.
+@@ -335,10 +361,10 @@ impl EvcpManager {
+     /// Updates the chargingalert with the given value.
+     pub async fn update_chargingalert_state(&mut self, value: HvChargingAlertT) {
+         info!("update_chargingalert_state value: {:?}", value);
+-        self.evcp_state
+-            .lock()
+-            .await
+-            .update_state(EvcpStateType::ChargingAlert, EvcpStateValue::ChargingAlert(value));
++        self.evcp_state.lock().await.update_state(
++            EvcpStateType::ChargingAlert,
++            EvcpStateValue::ChargingAlert(value),
++        );
+     }
+ 
+     /// Updates the chargeusocreachablewarning with the given value.
+@@ -358,12 +384,23 @@ impl EvcpManager {
+         evcharge_notification_publisher: Arc<Mutex<Option<Publisher<EvChargeNotification>>>>,
+     ) -> sdv::status::SdvResult<()> {
+         debug!("handle_charge_state_transition ");
+-        let previous_state =
+-            self.evcp_state.lock().await.get_previous_state(EvcpStateType::ChargeState).cloned();
+-        let current_state =
+-            self.evcp_state.lock().await.get_current_state(EvcpStateType::ChargeState).cloned();
++        let previous_state = self
++            .evcp_state
++            .lock()
++            .await
++            .get_previous_state(EvcpStateType::ChargeState)
++            .cloned();
++        let current_state = self
++            .evcp_state
++            .lock()
++            .await
++            .get_current_state(EvcpStateType::ChargeState)
++            .cloned();
+ 
+-        info!("handle_charge_state_transition Previous ChargeState: {:?} &  Current ChargeState: {:?}", previous_state, current_state);
++        info!(
++            "handle_charge_state_transition Previous ChargeState: {:?} &  Current ChargeState: {:?}",
++            previous_state, current_state
++        );
+ 
+         match (previous_state, current_state) {
+             ///@req 616847: "EV Charge status" start in progress update
+@@ -461,10 +498,17 @@ impl EvcpManager {
+             .await
+             .get_previous_state(EvcpStateType::V2GServiceState)
+             .cloned();
+-        let current_state =
+-            self.evcp_state.lock().await.get_current_state(EvcpStateType::V2GServiceState).cloned();
++        let current_state = self
++            .evcp_state
++            .lock()
++            .await
++            .get_current_state(EvcpStateType::V2GServiceState)
++            .cloned();
+ 
+-        info!("handle_v2gservice_state_transition Previous V2GServiceState: {:?} & Current V2GServiceState: {:?}", previous_state, current_state);
++        info!(
++            "handle_v2gservice_state_transition Previous V2GServiceState: {:?} & Current V2GServiceState: {:?}",
++            previous_state, current_state
++        );
+ 
+         match (previous_state, current_state) {
+             ///@req 616856: V2gServiceState notification
+@@ -512,10 +556,17 @@ impl EvcpManager {
+             .await
+             .get_previous_state(EvcpStateType::V2XFailureAlert)
+             .cloned();
+-        let current_state =
+-            self.evcp_state.lock().await.get_current_state(EvcpStateType::V2XFailureAlert).cloned();
++        let current_state = self
++            .evcp_state
++            .lock()
++            .await
++            .get_current_state(EvcpStateType::V2XFailureAlert)
++            .cloned();
+ 
+-        info!("handle_v2xfailure_state_transition Previous V2XFailureAlert: {:?} & Current V2XFailureAlert: {:?}", previous_state, current_state);
++        info!(
++            "handle_v2xfailure_state_transition Previous V2XFailureAlert: {:?} & Current V2XFailureAlert: {:?}",
++            previous_state, current_state
++        );
+ 
+         match (previous_state, current_state) {
+             ///@req 616855: V2xFailure notification
+@@ -586,7 +637,10 @@ impl EvcpManager {
+             .get_current_state(EvcpStateType::V2xEnergyDurabilityWarning)
+             .cloned();
+ 
+-        info!("handle_v2xenergydurabilitywarning_state_transition Previous v2xenergydurabilitywarning_state: {:?} & Current v2xenergydurabilitywarning_state: {:?}", previous_state, current_state);
++        info!(
++            "handle_v2xenergydurabilitywarning_state_transition Previous v2xenergydurabilitywarning_state: {:?} & Current v2xenergydurabilitywarning_state: {:?}",
++            previous_state, current_state
++        );
+ 
+         match (previous_state, current_state) {
+             ///@req 616852: V2xEnergyDurabilityWarning Info1 notification
+@@ -641,12 +695,23 @@ impl EvcpManager {
+         evcharge_notification_publisher: Arc<Mutex<Option<Publisher<EvChargeNotification>>>>,
+     ) {
+         debug!("handle_chargingalert_state_transition");
+-        let previous_state =
+-            self.evcp_state.lock().await.get_previous_state(EvcpStateType::ChargingAlert).cloned();
+-        let current_state =
+-            self.evcp_state.lock().await.get_current_state(EvcpStateType::ChargingAlert).cloned();
++        let previous_state = self
++            .evcp_state
++            .lock()
++            .await
++            .get_previous_state(EvcpStateType::ChargingAlert)
++            .cloned();
++        let current_state = self
++            .evcp_state
++            .lock()
++            .await
++            .get_current_state(EvcpStateType::ChargingAlert)
++            .cloned();
+ 
+-        info!("handle_chargingalert_state_transition Previous ChargingAlert: {:?} & Current ChargingAlert: {:?}", previous_state, current_state);
++        info!(
++            "handle_chargingalert_state_transition Previous ChargingAlert: {:?} & Current ChargingAlert: {:?}",
++            previous_state, current_state
++        );
+ 
+         match (previous_state, current_state) {
+             ///@req 616858: Charging alert
+@@ -682,7 +747,10 @@ impl EvcpManager {
+             .get_current_state(EvcpStateType::ChargeUsocReachableWarning)
+             .cloned();
+ 
+-        info!("handle_v2xfailure_state_transition Previous ChargeUsocReachableWarning: {:?} & Current ChargeUsocReachableWarning: {:?}", previous_state, current_state);
++        info!(
++            "handle_v2xfailure_state_transition Previous ChargeUsocReachableWarning: {:?} & Current ChargeUsocReachableWarning: {:?}",
++            previous_state, current_state
++        );
+ 
+         match (previous_state, current_state) {
+             ///@req 616857: Charge USOC reachable warning notification
+@@ -718,7 +786,10 @@ impl EvcpManager {
+             .await
+             .get_current_state(EvcpStateType::AuthorizationStatus)
+             .cloned();
+-        info!("Current authorization: {:?}", current_state_authorizationstatus);
++        info!(
++            "Current authorization: {:?}",
++            current_state_authorizationstatus
++        );
+ 
+         // Always check authorization status, but do not require for V2G_INHIB notifications
+         let is_authorized = if let Some(EvcpStateValue::AuthorizationStatus(current_status)) =
+@@ -734,7 +805,10 @@ impl EvcpManager {
+             || notification == EvChargeNotificationT::EV_CHARGE_NOTIFICATION_T_V2G_INHIB_INFO_2
+             || notification == EvChargeNotificationT::EV_CHARGE_NOTIFICATION_T_V2G_INHIB_ALERT
+         {
+-            debug!("Sending notification(Authorized/V2G_INHIB ): {:?} ", notification);
++            debug!(
++                "Sending notification(Authorized/V2G_INHIB ): {:?} ",
++                notification
++            );
+             let mut msg = EvChargeNotification {
+                 notification: EnumOrUnknown::new(notification),
+                 ..Default::default()
+@@ -758,19 +832,59 @@ impl EvcpManager {
+     pub async fn store_data(&self) {
+         ///@req 616846: Persistency management for EV charge notifications
+         debug!("store_data method called ");
+-        let value_msg = EvcpMpscValue { value_for_msg: true };
+-        let msg = EvcpMpsc { msg_type: EvcpMpscMsgType::STORE_DATA, msg_value: value_msg };
++        let value_msg = EvcpMpscValue {
++            value_for_msg: true,
++        };
++        let msg = EvcpMpsc {
++            msg_type: EvcpMpscMsgType::STORE_DATA,
++            msg_value: value_msg,
++            responder: None,
++        };
+         if let Err(e) = self.evcp_tx.send(msg).await {
+             log::error!("Failed to send STORE_DATA message: {:?}", e);
+         }
+     }
+ 
+     pub async fn restore_data(&self) {
+-        debug!("restore_data method called ");
+-        let value_msg = EvcpMpscValue { value_for_msg: true };
+-        let msg = EvcpMpsc { msg_type: EvcpMpscMsgType::READ_DATA, msg_value: value_msg };
+-        if let Err(e) = self.evcp_tx.send(msg).await {
+-            log::error!("Failed to send RESTORE_DATA message: {:?}", e);
++        loop {
++            let (tx, rx) = oneshot::channel();
++            debug!("restore_data method called ");
++            let value_msg = EvcpMpscValue {
++                value_for_msg: true,
++            };
++            let msg = EvcpMpsc {
++                msg_type: EvcpMpscMsgType::READ_DATA,
++                msg_value: value_msg,
++                responder: Some(tx),
++            };
++
++            if let Err(e) = self.evcp_tx.send(msg).await {
++                error!(
++                    "Failed to send RESTORE_DATA message: {:?}. Retrying in 5s.",
++                    e
++                );
++                //tokio::time::sleep(tokio::time::Duration::from_secs(5)).await;
++                //continue;
++            }
++
++            match rx.await {
++                Ok(true) => {
++                    info!("Successfully restored data from NVM.");
++                    break; // Success, exit loop
++                }
++                Ok(false) => {
++                    error!(
++                        "Failed to restore data from NVM, NVM service might be unavailable. Retrying in 5s."
++                    );
++                }
++                Err(e) => {
++                    error!(
++                        "Failed to receive response for RESTORE_DATA: {:?}. Retrying in 5s.",
++                        e
++                    );
++                }
++            }
++            tokio::time::sleep(tokio::time::Duration::from_secs(5)).await;
+         }
+     }
+ 
+@@ -778,34 +892,51 @@ impl EvcpManager {
+     pub async fn read_evcp_state_from_nvm(
+         &self,
+         nvm_helper_service_bundle: &mut NvmHelperServiceBundle,
+-    ) {
+-        debug!("read_evcp_state_from_nvm()");
++    ) -> bool {
++        debug!("read_evcp_state_from_nvm() ");
++
++        match read_evcp_state_from_db(nvm_helper_service_bundle).await {
++            Ok(evcp_state_s) => {
++                info!("ECPU state read from NVM: {:?}", evcp_state_s);
++
++                self.evcp_state.lock().await.update_state(
++                    EvcpStateType::ChargeState,
++                    EvcpStateValue::ChargeState(
++                        evcp_state_s.ev_charge_status.enum_value_or_default(),
++                    ),
++                );
++                self.evcp_state.lock().await.update_state(
++                    EvcpStateType::V2GServiceState,
++                    EvcpStateValue::V2GServiceState(
++                        evcp_state_s.v2g_service_state.enum_value_or_default(),
++                    ),
++                );
+ 
+-        let evcp_state_s = match read_evcp_state_from_db(nvm_helper_service_bundle).await {
+-            Ok(state) => state,
++                self.evcp_state.lock().await.update_state(
++                    EvcpStateType::V2xEnergyDurabilityWarning,
++                    EvcpStateValue::V2xEnergyDurabilityWarning(
++                        evcp_state_s
++                            .v2x_energy_durability_warning
++                            .enum_value_or_default(),
++                    ),
++                );
++                true
++            }
+             Err(e) => {
+-                error!("Failed to read state from NVM: {:?}", e);
+-                return; // EvcpStatus::None;
++                // If the database file is not found, it's not an error; it's a fresh start.
++                // We treat this as a success and proceed with the default state.
++                // Any other error is a genuine failure.
++                if e.status_code() == SdvStatusCode::NotFound {
++                    info!(
++                        "NVM database not found. Starting with default state. This is normal on a fresh start."
++                    );
++                    true // Treat "Not Found" as a success for startup purposes.
++                } else {
++                    error!("Failed to read state from NVM: {:?}", e);
++                    false // Other I/O errors are actual failures.
++                }
+             }
+-        };
+-
+-        info!("ECPU state read from NVM: {:?}", evcp_state_s);
+-
+-        self.evcp_state.lock().await.update_state(
+-            EvcpStateType::ChargeState,
+-            EvcpStateValue::ChargeState(evcp_state_s.ev_charge_status.enum_value_or_default()),
+-        );
+-        self.evcp_state.lock().await.update_state(
+-            EvcpStateType::V2GServiceState,
+-            EvcpStateValue::V2GServiceState(evcp_state_s.v2g_service_state.enum_value_or_default()),
+-        );
+-
+-        self.evcp_state.lock().await.update_state(
+-            EvcpStateType::V2xEnergyDurabilityWarning,
+-            EvcpStateValue::V2xEnergyDurabilityWarning(
+-                evcp_state_s.v2x_energy_durability_warning.enum_value_or_default(),
+-            ),
+-        );
++        }
+     }
+ 
+     /// Stores the current EVCP state to NVM.
+@@ -815,8 +946,12 @@ impl EvcpManager {
+     ) {
+         info!("store_evcp_state_to_nvm called");
+ 
+-        let ev_charge_status_s = if let Some(EvcpStateValue::ChargeState(charge_state)) =
+-            self.evcp_state.lock().await.get_current_state(EvcpStateType::ChargeState).cloned()
++        let ev_charge_status_s = if let Some(EvcpStateValue::ChargeState(charge_state)) = self
++            .evcp_state
++            .lock()
++            .await
++            .get_current_state(EvcpStateType::ChargeState)
++            .cloned()
+         {
+             charge_state
+         } else {
+@@ -824,7 +959,11 @@ impl EvcpManager {
+         };
+ 
+         let v2g_service_state_s = if let Some(EvcpStateValue::V2GServiceState(v2g_service_state)) =
+-            self.evcp_state.lock().await.get_current_state(EvcpStateType::V2GServiceState).cloned()
++            self.evcp_state
++                .lock()
++                .await
++                .get_current_state(EvcpStateType::V2GServiceState)
++                .cloned()
+         {
+             v2g_service_state
+         } else {
+@@ -858,15 +997,15 @@ impl EvcpManager {
+ 
+ async fn mw_observer_thread<
+     M: ::protobuf::Message + subscriber::Metadata + UnitType + 'static + std::fmt::Debug,
+-    T: std::marker::Send + 'static,
+ >(
+     sdv_comms: Arc<dyn Communicate>,
+     package_name: &'static str,
+     bundle_name: &'static str,
+     service_unit_name: &'static str,
+-    tx_topic: Sender<T>,
+-    process_message: fn(M, &Sender<T>),
+-    process_message_removed: fn(&Sender<T>),
++    tx_topic: Sender<EvcpMpsc>,
++    process_message: fn(M, Sender<EvcpMpsc>, Arc<Mutex<Option<NvmHelperServiceBundle>>>),
++    process_message_removed: fn(Sender<EvcpMpsc>, Arc<Mutex<Option<NvmHelperServiceBundle>>>),
++    nvm_helper_service_bundle: Arc<Mutex<Option<NvmHelperServiceBundle>>>,
+ ) {
+     let unit_query = UnitQuery::Name(
+         UnitName::builder()
+@@ -877,7 +1016,10 @@ async fn mw_observer_thread<
+             .unwrap(),
+     );
+ 
+-    let subscribe_options = SubscribeOptions::builder().read_on_subscribe(true).build().unwrap();
++    let subscribe_options = SubscribeOptions::builder()
++        .read_on_subscribe(true)
++        .build()
++        .unwrap();
+ 
+     let topic = Topic::new(unit_query);
+     let mut observer = topic
+@@ -890,7 +1032,7 @@ async fn mw_observer_thread<
+             Ok(vec_data) => {
+                 for data in vec_data {
+                     info!("Received message: {:?}", data);
+-                    process_message(data, &tx_topic);
++                    process_message(data, tx_topic.clone(), nvm_helper_service_bundle.clone());
+                 }
+             }
+             // Handle FMQ overflow
+@@ -906,7 +1048,7 @@ async fn mw_observer_thread<
+             // Handle service unavailability
+             Err(e) if e.status_code() == SdvStatusCode::Unavailable => {
+                 warn!("Observer unavailable for {}: {:?}", service_unit_name, e);
+-                process_message_removed(&tx_topic);
++                process_message_removed(tx_topic.clone(), nvm_helper_service_bundle.clone());
+             }
+             Err(e) => {
+                 log::error!("Observer error for {}: {:?}", service_unit_name, e);
+@@ -927,25 +1069,44 @@ async fn mw_observer_thread<
+ ///
+ /// * `data` - The incoming `AuthorizationStatus` data.
+ /// * `tx_topic_auth` - A reference to the sender for EVCP messages.
+-pub fn process_authorization_status(data: AuthorizationStatus, tx_topic_auth: &Sender<EvcpMpsc>) {
++pub fn process_authorization_status(
++    data: AuthorizationStatus,
++    tx_topic_auth: Sender<EvcpMpsc>,
++    _nvm_helper_service_bundle: Arc<Mutex<Option<NvmHelperServiceBundle>>>,
++) {
+     info!("process_authorization_status ");
+-
+-    let value = EvcpMpscValue { value_auth: data.authorization_status.unwrap() };
+-    let msg = EvcpMpsc { msg_type: EvcpMpscMsgType::AUTH, msg_value: value };
++    let value = EvcpMpscValue {
++        value_auth: data.authorization_status.unwrap(),
++    };
++    let msg = EvcpMpsc {
++        msg_type: EvcpMpscMsgType::AUTH,
++        msg_value: value,
++        responder: None,
++    };
+     let _ = tx_topic_auth.try_send(msg);
+ }
+ 
+-pub fn process_authorization_status_removed(tx_topic_auth: &Sender<EvcpMpsc>) {
++pub fn process_authorization_status_removed(
++    tx_topic_auth: Sender<EvcpMpsc>,
++    _nvm_helper_service_bundle: Arc<Mutex<Option<NvmHelperServiceBundle>>>,
++) {
+     info!("process_authorization_status_removed ",);
+ 
+     let value = EvcpMpscValue {
+         value_auth: AuthorizationStatusCode::AUTHORIZATION_STATUS_CODE_NOT_AUTHORIZED,
+     };
+-    let msg = EvcpMpsc { msg_type: EvcpMpscMsgType::AUTH, msg_value: value };
++    let msg = EvcpMpsc {
++        msg_type: EvcpMpscMsgType::AUTH,
++        msg_value: value,
++        responder: None,
++    };
+     let _ = tx_topic_auth.try_send(msg);
+ }
+ 
+-fn process_ev_topic_removed(_tx_topic_auth: &Sender<EvcpMpsc>) {
++fn process_ev_topic_removed(
++    _tx_topic_auth: Sender<EvcpMpsc>,
++    _nvm_helper_service_bundle: Arc<Mutex<Option<NvmHelperServiceBundle>>>,
++) {
+     //this funtion is just to satisfy the compiler, it is not used
+ }
+ 
+@@ -958,15 +1119,48 @@ fn process_ev_topic_removed(_tx_topic_auth: &Sender<EvcpMpsc>) {
+ ///
+ /// * `data` - The incoming `ChargeState` data.
+ /// * `tx_topic_auth` - A reference to the sender for EVCP messages.
+-pub fn process_charge_state(data: ChargeState, tx_topic_auth: &Sender<EvcpMpsc>) {
++pub fn process_charge_state(
++    data: ChargeState,
++    tx_topic_auth: Sender<EvcpMpsc>,
++    nvm_helper_service_bundle: Arc<Mutex<Option<NvmHelperServiceBundle>>>,
++) {
+     info!("process_charge_state ");
++    tokio::spawn(async move {
++        let mut nvm_bundle_guard = nvm_helper_service_bundle.lock().await;
++        if let Some(nvm_bundle) = &mut *nvm_bundle_guard {
++            match read_evcp_state_from_db(nvm_bundle).await {
++                Ok(evcp_state_s) => {
++                    info!("Successfully read state from NVM: {:?}", evcp_state_s);
++                }
++                Err(e) => {
++                    if e.status_code() == SdvStatusCode::NotFound {
++                        info!(
++                            "NVM database not found. Starting with default state. This is normal on a fresh start."
++                        );
++                    } else {
++                        warn!(
++                            "Failed to read state from NVM, skipping message processing: {:?}",
++                            e
++                        );
++                        return; // Return from the spawned task
++                    }
++                }
++            }
++        } else {
++            warn!("NVM service not available, skipping message processing for charge state");
++            return;
++        }
+ 
+-    let value = EvcpMpscValue {
+-        //value_charge_state: HvChgStateT::HV_CHG_STATE_T_CHARGE_IN_PROGRESS,
+-        value_charge_state: data.value.enum_value_or_default(),
+-    };
+-    let msg = EvcpMpsc { msg_type: EvcpMpscMsgType::SUBSCRIBE_CHARGESTATE_DATA, msg_value: value };
+-    let _ = tx_topic_auth.try_send(msg);
++        let value = EvcpMpscValue {
++            value_charge_state: data.value.enum_value_or_default(),
++        };
++        let msg = EvcpMpsc {
++            msg_type: EvcpMpscMsgType::SUBSCRIBE_CHARGESTATE_DATA,
++            msg_value: value,
++            responder: None,
++        };
++        let _ = tx_topic_auth.try_send(msg);
++    });
+ }
+ 
+ /// Processes incoming V2G service state data and sends it to the EVCP thread.
+@@ -978,13 +1172,48 @@ pub fn process_charge_state(data: ChargeState, tx_topic_auth: &Sender<EvcpMpsc>)
+ ///
+ /// * `data` - The incoming `V2gServiceState` data.
+ /// * `tx_topic_auth` - A reference to the sender for EVCP messages.
+-pub fn process_v2gservice_state(data: V2gServiceState, tx_topic_auth: &Sender<EvcpMpsc>) {
++pub fn process_v2gservice_state(
++    data: V2gServiceState,
++    tx_topic_auth: Sender<EvcpMpsc>,
++    nvm_helper_service_bundle: Arc<Mutex<Option<NvmHelperServiceBundle>>>,
++) {
+     info!("process_v2gservice_state ");
++    tokio::spawn(async move {
++        let mut nvm_bundle_guard = nvm_helper_service_bundle.lock().await;
++        if let Some(nvm_bundle) = &mut *nvm_bundle_guard {
++            match read_evcp_state_from_db(nvm_bundle).await {
++                Ok(evcp_state_s) => {
++                    info!("Successfully read state from NVM: {:?}", evcp_state_s);
++                }
++                Err(e) => {
++                    if e.status_code() == SdvStatusCode::NotFound {
++                        info!(
++                            "NVM database not found. Starting with default state. This is normal on a fresh start."
++                        );
++                    } else {
++                        warn!(
++                            "Failed to read state from NVM, skipping message processing: {:?}",
++                            e
++                        );
++                        return; // Return from the spawned task
++                    }
++                }
++            }
++        } else {
++            warn!("NVM service not available, skipping message processing for charge state");
++            return;
++        }
+ 
+-    let value = EvcpMpscValue { value_v2gservice_state: data.value.enum_value_or_default() };
+-    let msg =
+-        EvcpMpsc { msg_type: EvcpMpscMsgType::SUBSCRIBE_V2GSERVICESTATE_DATA, msg_value: value };
+-    let _ = tx_topic_auth.try_send(msg);
++        let value = EvcpMpscValue {
++            value_v2gservice_state: data.value.enum_value_or_default(),
++        };
++        let msg = EvcpMpsc {
++            msg_type: EvcpMpscMsgType::SUBSCRIBE_V2GSERVICESTATE_DATA,
++            msg_value: value,
++            responder: None,
++        };
++        let _ = tx_topic_auth.try_send(msg);
++    });
+ }
+ 
+ /// Processes incoming V2X failure alert event data and sends it to the EVCP thread.
+@@ -996,51 +1225,178 @@ pub fn process_v2gservice_state(data: V2gServiceState, tx_topic_auth: &Sender<Ev
+ ///
+ /// * `data` - The incoming `V2xFailure` data.
+ /// * `tx_topic_auth` - A reference to the sender for EVCP messages.
+-pub fn process_v2xfailurealert_event(data: V2xFailure, tx_topic_auth: &Sender<EvcpMpsc>) {
++pub fn process_v2xfailurealert_event(
++    data: V2xFailure,
++    tx_topic_auth: Sender<EvcpMpsc>,
++    nvm_helper_service_bundle: Arc<Mutex<Option<NvmHelperServiceBundle>>>,
++) {
+     info!("process_v2xfailurealert_event ");
++    tokio::spawn(async move {
++        let mut nvm_bundle_guard = nvm_helper_service_bundle.lock().await;
++        if let Some(nvm_bundle) = &mut *nvm_bundle_guard {
++            match read_evcp_state_from_db(nvm_bundle).await {
++                Ok(evcp_state_s) => {
++                    info!("Successfully read state from NVM: {:?}", evcp_state_s);
++                }
++                Err(e) => {
++                    if e.status_code() == SdvStatusCode::NotFound {
++                        info!(
++                            "NVM database not found. Starting with default state. This is normal on a fresh start."
++                        );
++                    } else {
++                        warn!(
++                            "Failed to read state from NVM, skipping message processing: {:?}",
++                            e
++                        );
++                        return; // Return from the spawned task
++                    }
++                }
++            }
++        } else {
++            warn!("NVM service not available, skipping message processing for charge state");
++            return;
++        }
+ 
+-    let value = EvcpMpscValue { value_v2xfailurealert_event: data.value.enum_value_or_default() };
+-    let msg = EvcpMpsc { msg_type: EvcpMpscMsgType::SUBSCRIBE_V2XFAILURE_DATA, msg_value: value };
+-    let _ = tx_topic_auth.try_send(msg);
++        let value = EvcpMpscValue {
++            value_v2xfailurealert_event: data.value.enum_value_or_default(),
++        };
++        let msg = EvcpMpsc {
++            msg_type: EvcpMpscMsgType::SUBSCRIBE_V2XFAILURE_DATA,
++            msg_value: value,
++            responder: None,
++        };
++        let _ = tx_topic_auth.try_send(msg);
++    });
+ }
+ 
+ pub fn process_v2xenergydurabilitywarning_event(
+     data: V2xEnergyDurabilityWarning,
+-    tx_topic_auth: &Sender<EvcpMpsc>,
++    tx_topic_auth: Sender<EvcpMpsc>,
++    nvm_helper_service_bundle: Arc<Mutex<Option<NvmHelperServiceBundle>>>,
+ ) {
+     info!("process_v2xenergydurabilitywarning_event ");
++    tokio::spawn(async move {
++        let mut nvm_bundle_guard = nvm_helper_service_bundle.lock().await;
++        if let Some(nvm_bundle) = &mut *nvm_bundle_guard {
++            match read_evcp_state_from_db(nvm_bundle).await {
++                Ok(evcp_state_s) => {
++                    info!("Successfully read state from NVM: {:?}", evcp_state_s);
++                }
++                Err(e) => {
++                    if e.status_code() == SdvStatusCode::NotFound {
++                        info!(
++                            "NVM database not found. Starting with default state. This is normal on a fresh start."
++                        );
++                    } else {
++                        warn!(
++                            "Failed to read state from NVM, skipping message processing: {:?}",
++                            e
++                        );
++                        return; // Return from the spawned task
++                    }
++                }
++            }
++        } else {
++            warn!("NVM service not available, skipping message processing for charge state");
++            return;
++        }
+ 
+-    let value = EvcpMpscValue {
+-        value_v2xenergydurabilitywarning_event: data.value.enum_value_or_default(),
+-    };
+-    let msg = EvcpMpsc {
+-        msg_type: EvcpMpscMsgType::SUBSCRIBE_V2XENERGYDURABILITYWARNING_DATA,
+-        msg_value: value,
+-    };
+-    let _ = tx_topic_auth.try_send(msg);
++        let value = EvcpMpscValue {
++            value_v2xenergydurabilitywarning_event: data.value.enum_value_or_default(),
++        };
++        let msg = EvcpMpsc {
++            msg_type: EvcpMpscMsgType::SUBSCRIBE_V2XENERGYDURABILITYWARNING_DATA,
++            msg_value: value,
++            responder: None,
++        };
++        let _ = tx_topic_auth.try_send(msg);
++    });
+ }
+ 
+-pub fn process_chargingalert_event(data: ChargingAlert, tx_topic_auth: &Sender<EvcpMpsc>) {
++pub fn process_chargingalert_event(
++    data: ChargingAlert,
++    tx_topic_auth: Sender<EvcpMpsc>,
++    nvm_helper_service_bundle: Arc<Mutex<Option<NvmHelperServiceBundle>>>,
++) {
+     info!("process_chargingalert_event ");
++    tokio::spawn(async move {
++        let mut nvm_bundle_guard = nvm_helper_service_bundle.lock().await;
++        if let Some(nvm_bundle) = &mut *nvm_bundle_guard {
++            match read_evcp_state_from_db(nvm_bundle).await {
++                Ok(evcp_state_s) => {
++                    info!("Successfully read state from NVM: {:?}", evcp_state_s);
++                }
++                Err(e) => {
++                    if e.status_code() == SdvStatusCode::NotFound {
++                        info!(
++                            "NVM database not found. Starting with default state. This is normal on a fresh start."
++                        );
++                    } else {
++                        warn!(
++                            "Failed to read state from NVM, skipping message processing: {:?}",
++                            e
++                        );
++                        return; // Return from the spawned task
++                    }
++                }
++            }
++        } else {
++            warn!("NVM service not available, skipping message processing for charge state");
++            return;
++        }
+ 
+-    let value = EvcpMpscValue { value_chargingalert_event: data.value.enum_value_or_default() };
+-    let msg =
+-        EvcpMpsc { msg_type: EvcpMpscMsgType::SUBSCRIBE_CHARGINGALERT_DATA, msg_value: value };
+-    let _ = tx_topic_auth.try_send(msg);
++        let value = EvcpMpscValue {
++            value_chargingalert_event: data.value.enum_value_or_default(),
++        };
++        let msg = EvcpMpsc {
++            msg_type: EvcpMpscMsgType::SUBSCRIBE_CHARGINGALERT_DATA,
++            msg_value: value,
++            responder: None,
++        };
++        let _ = tx_topic_auth.try_send(msg);
++    });
+ }
+ 
+ pub fn process_chargeusocreachablewarning_event(
+     data: ChargeUsocReachableWarning,
+-    tx_topic_auth: &Sender<EvcpMpsc>,
++    tx_topic_auth: Sender<EvcpMpsc>,
++    nvm_helper_service_bundle: Arc<Mutex<Option<NvmHelperServiceBundle>>>,
+ ) {
+     info!("process_chargeusocreachablewarning_event ");
++    tokio::spawn(async move {
++        let mut nvm_bundle_guard = nvm_helper_service_bundle.lock().await;
++        if let Some(nvm_bundle) = &mut *nvm_bundle_guard {
++            match read_evcp_state_from_db(nvm_bundle).await {
++                Ok(evcp_state_s) => {
++                    info!("Successfully read state from NVM: {:?}", evcp_state_s);
++                }
++                Err(e) => {
++                    if e.status_code() == SdvStatusCode::NotFound {
++                        info!(
++                            "NVM database not found. Starting with default state. This is normal on a fresh start."
++                        );
++                    } else {
++                        warn!(
++                            "Failed to read state from NVM, skipping message processing: {:?}",
++                            e
++                        );
++                        return; // Return from the spawned task
++                    }
++                }
++            }
++        } else {
++            warn!("NVM service not available, skipping message processing for charge state");
++            return;
++        }
+ 
+-    let value = EvcpMpscValue {
+-        value_chargeusocreachablewarning_event: data.value.enum_value_or_default(),
+-    };
+-    let msg = EvcpMpsc {
+-        msg_type: EvcpMpscMsgType::SUBSCRIBE_CHARGEUSOCREACHABLEWARNING_DATA,
+-        msg_value: value,
+-    };
+-    let _ = tx_topic_auth.try_send(msg);
++        let value = EvcpMpscValue {
++            value_chargeusocreachablewarning_event: data.value.enum_value_or_default(),
++        };
++        let msg = EvcpMpsc {
++            msg_type: EvcpMpscMsgType::SUBSCRIBE_CHARGEUSOCREACHABLEWARNING_DATA,
++            msg_value: value,
++            responder: None,
++        };
++        let _ = tx_topic_auth.try_send(msg);
++    });
+ }
+diff --git a/src/service/evcp_thread.rs b/src/service/evcp_thread.rs
+index 7a6222c47c115613a8fc6ff3188b7af392578f3e..47f94142eee7f6f722e5be7c79257661c0785d41 100644
+--- a/src/service/evcp_thread.rs
++++ b/src/service/evcp_thread.rs
+@@ -14,7 +14,7 @@
+ use std::sync::Arc;
+ 
+ // External crate imports
+-use tokio::sync::{mpsc::Receiver, Mutex};
++use tokio::sync::{Mutex, mpsc::Receiver};
+ use tokio_util::sync::CancellationToken;
+ 
+ use sdv::{mw::Publisher, status::SdvResult};
+@@ -22,8 +22,6 @@ use sdv::{mw::Publisher, status::SdvResult};
+ use oem_vehicle_messages_catalog_ampere_v1::cloud_types::AuthorizationStatusCode;
+ use oem_vehicle_messages_catalog_ampere_v1::ev_charge_notif::EvChargeNotification;
+ 
+-use nvmhelper::NvmHelperServiceBundle;
+-
+ // Internal crate imports
+ use crate::service::evcp_manager;
+ use crate::service::evcp_manager::EvcpManager;
+@@ -35,7 +33,6 @@ pub async fn evcp_thread(
+     evcp_manager: EvcpManager,
+     mut evcp_rx: Receiver<evcp_manager::EvcpMpsc>,
+     evcharge_notification_publisher: Arc<Mutex<Option<Publisher<EvChargeNotification>>>>,
+-    mut nvm_helper_service_bundle: NvmHelperServiceBundle,
+ ) -> SdvResult<()> {
+     debug!(
+         "started evcp_thread ...   thread id: {:?} & name: {}",
+@@ -60,7 +57,9 @@ pub async fn evcp_thread(
+                     // SAFETY: We assume `evcp_value` contains valid fields set by the sender.
+                     unsafe {
+                         let value_charge_state = evcp_value.value_charge_state;
+-                        evcp_manager_instance.update_charge_state(value_charge_state).await;
++                        evcp_manager_instance
++                            .update_charge_state(value_charge_state)
++                            .await;
+                         evcp_manager_instance.store_data().await;
+                         let _ = evcp_manager_instance
+                             .handle_charge_state_transition(evcharge_notification_publisher.clone())
+@@ -74,7 +73,9 @@ pub async fn evcp_thread(
+                     // SAFETY: We assume `evcp_value` contains valid fields set by the sender.
+                     unsafe {
+                         let value_v2gservice_state = evcp_value.value_v2gservice_state;
+-                        evcp_manager_instance.update_v2gservice_state(value_v2gservice_state).await;
++                        evcp_manager_instance
++                            .update_v2gservice_state(value_v2gservice_state)
++                            .await;
+                         evcp_manager_instance.store_data().await;
+                         evcp_manager_instance
+                             .handle_v2gservice_state_transition(
+@@ -163,17 +164,31 @@ pub async fn evcp_thread(
+                 }
+                 EvcpMpscMsgType::STORE_DATA => {
+                     debug!("Processing STORE_DATA ");
+-
+-                    let mut _value = evcp_manager_instance
+-                        .store_evcp_state_to_nvm(&mut nvm_helper_service_bundle)
+-                        .await;
++                    let mut nvm_bundle_guard =
++                        evcp_manager_instance.nvm_helper_service_bundle.lock().await;
++                    if let Some(nvm_bundle) = &mut *nvm_bundle_guard {
++                        let _value = evcp_manager_instance
++                            .store_evcp_state_to_nvm(nvm_bundle)
++                            .await;
++                    } else {
++                        error!("NVM service not available for STORE_DATA");
++                    }
+                 }
+                 EvcpMpscMsgType::READ_DATA => {
+                     debug!("Processing READ_DATA ");
+-
+-                    let _evcp_status = evcp_manager_instance
+-                        .read_evcp_state_from_nvm(&mut nvm_helper_service_bundle)
+-                        .await;
++                    let mut success = false;
++                    let mut nvm_bundle_guard =
++                        evcp_manager_instance.nvm_helper_service_bundle.lock().await;
++                    if let Some(nvm_bundle) = &mut *nvm_bundle_guard {
++                        success = evcp_manager_instance
++                            .read_evcp_state_from_nvm(nvm_bundle)
++                            .await;
++                    } else {
++                        error!("NVM service not available for READ_DATA");
++                    }
++                    if let Some(responder) = message.responder {
++                        let _ = responder.send(success);
++                    }
+                 }
+                 EvcpMpscMsgType::AUTH => {
+                     info!("Received authorization from OCM");
+diff --git a/src/states/evcp_state.rs b/src/states/evcp_state.rs
+index 5b61d783386147cd9cbb3edc0c84851ed1ea1576..d0a2bcb466282a1e26f16413e939176cae59bd62 100644
+--- a/src/states/evcp_state.rs
++++ b/src/states/evcp_state.rs
+@@ -28,7 +28,10 @@ pub struct EvcpState {
+ 
+ impl EvcpState {
+     pub fn new() -> Self {
+-        Self { current_state: HashMap::new(), previous_state: HashMap::new() }
++        Self {
++            current_state: HashMap::new(),
++            previous_state: HashMap::new(),
++        }
+     }
+ 
+     pub fn update_state(&mut self, state_type: EvcpStateType, new_value: EvcpStateValue) {
+diff --git a/src/storage/evcp_storage.rs b/src/storage/evcp_storage.rs
+index f6b8e37b61367b8597b3f9efedab2086d2a90971..66a119973da759e8b5b0516a74b71a5faf5ec0ee 100644
+--- a/src/storage/evcp_storage.rs
++++ b/src/storage/evcp_storage.rs
+@@ -19,6 +19,8 @@ use nvmhelper::NvmHelperServiceBundle;
+ 
+ use log::{debug, error, info};
+ use sdv::status::SdvStatus;
++use sdv::status::SdvStatusCode;
++use tokio::time::Duration;
+ 
+ pub async fn store_evcp_state_to_db(
+     nvm: &mut NvmHelperServiceBundle,
+@@ -37,7 +39,10 @@ pub async fn store_evcp_state_to_db(
+         v2x_energy_durability_warning: EnumOrUnknown::new(v2x_energy_durability_warning),
+         ..Default::default()
+     };
+-    debug!("store_evcp_state_to_db called with evcp_nvm_data_state: {:?}", evcp_nvm_data_state);
++    debug!(
++        "store_evcp_state_to_db called with evcp_nvm_data_state: {:?}",
++        evcp_nvm_data_state
++    );
+ 
+     match nvm.nvm_set(evcp_nvm_data_state).await {
+         Ok(_result) => {
+@@ -62,14 +67,20 @@ pub async fn read_evcp_state_from_db(
+     nvm: &mut NvmHelperServiceBundle,
+ ) -> Result<EvChargePublisherNvmData, SdvStatus> {
+     info!("read_evcp_state_from_db called");
+-    match nvm.nvm_get::<EvChargePublisherNvmData>().await {
+-        Ok(r) => {
++    let get_future = nvm.nvm_get::<EvChargePublisherNvmData>();
++
++    match tokio::time::timeout(Duration::from_secs(1), get_future).await {
++        Ok(Ok(r)) => {
+             info!("EVCP state data retrieved: {:?}", r);
+             Ok(r)
+         }
+-        Err(err) => {
++        Ok(Err(err)) => {
+             error!("Failed to retrieve EVCP state data: {:?}", err);
+             Err(err)
+         }
++        Err(_) => {
++            error!("Timeout: NvmManagerService did not respond within 10 seconds.");
++            Err(SdvStatus::new(SdvStatusCode::DeadlineExceeded))
++        }
+     }
+ }
